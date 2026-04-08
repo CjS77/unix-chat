@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.12.0 (2026-04-08)
+
+- feat: replace key exchange with ECDH-based peer-to-peer encryption
+- ci: initial ci action
+
 ## v0.11.0 (2026-04-06)
 
 - fix: prevent password exposure
