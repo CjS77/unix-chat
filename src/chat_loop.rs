@@ -291,12 +291,10 @@ fn socket_reader(
     printer: impl rustyline::ExternalPrinter,
 ) {
     let mut reader = BufReader::new(stream);
-    let shared_dir = shared_dir(topic);
     let mut inbox = Inbox {
         key,
         own_username,
-        reassembler: transfer::Reassembler::new(shared_dir.clone()),
-        shared_dir,
+        reassembler: transfer::Reassembler::new(shared_dir(topic)),
         printer,
     };
 
@@ -344,7 +342,6 @@ fn format_size(bytes: u64) -> String {
 struct Inbox<'a, P: rustyline::ExternalPrinter> {
     key: &'a [u8; 32],
     own_username: &'a str,
-    shared_dir: Option<PathBuf>,
     reassembler: transfer::Reassembler,
     printer: P,
 }
@@ -395,12 +392,10 @@ impl<P: rustyline::ExternalPrinter> Inbox<'_, P> {
     }
 
     fn save_file(&mut self, sender: &str, payload: &[u8]) {
-        let Some(dir) = self.shared_dir.clone() else {
-            self.notice("HOME not set, cannot save file");
-            return;
-        };
         let saved = transfer::parse_file_header(payload).and_then(|(name, header_len)| {
-            transfer::save_file(&dir, &name, &payload[header_len..]).map(|path| (name, path))
+            self.reassembler
+                .save_file(&name, &payload[header_len..])
+                .map(|path| (name, path))
         });
         match saved {
             Ok((name, path)) => self.announce_file(sender, &name, &path),

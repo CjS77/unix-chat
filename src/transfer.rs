@@ -113,6 +113,18 @@ impl Reassembler {
         }
     }
 
+    /// The directory files are saved in, or the one error reported when there is none.
+    fn shared_dir(&self) -> Result<&Path> {
+        self.spool_dir
+            .as_deref()
+            .ok_or_else(|| ChatError::Protocol("HOME not set, cannot save file".into()))
+    }
+
+    /// Save a single-frame file's `content` under `name` in the shared directory.
+    pub fn save_file(&self, name: &str, content: &[u8]) -> Result<PathBuf> {
+        save_file(self.shared_dir()?, name, content)
+    }
+
     /// Take one decrypted chunk from `sender`.
     ///
     /// A chunk for a transfer this receiver does not know about (because it joined after the first chunk, or the transfer
@@ -152,7 +164,7 @@ impl Reassembler {
         }
         self.forget_sender(&key.0);
         self.evict_oldest_if_full();
-        let sink = Sink::open(self.spool_dir.as_deref(), chunk)?;
+        let sink = Sink::open(self.shared_dir(), chunk)?;
         let started = match &sink {
             Sink::Spool(spool) => Event::FileStarted {
                 name: spool.name.clone(),
@@ -295,7 +307,7 @@ enum Sink {
 }
 
 impl Sink {
-    fn open(spool_dir: Option<&Path>, chunk: &ChunkedMessage) -> Result<Self> {
+    fn open(spool_dir: Result<&Path>, chunk: &ChunkedMessage) -> Result<Self> {
         let (kind, limit) = match chunk.msg_type {
             MessageType::File => ("file", MAX_TRANSFER_SIZE),
             _ => ("message", MAX_IN_MEMORY),
@@ -307,11 +319,7 @@ impl Sink {
             )));
         }
         match chunk.msg_type {
-            MessageType::File => {
-                let dir = spool_dir
-                    .ok_or_else(|| ChatError::Protocol("HOME not set, cannot save file".into()))?;
-                Spool::create(dir, chunk).map(Sink::Spool)
-            }
+            MessageType::File => Spool::create(spool_dir?, chunk).map(Sink::Spool),
             _ => Ok(Sink::Memory(Vec::new())),
         }
     }
@@ -766,6 +774,11 @@ mod tests {
             std::fs::read(dir.path().join("f.bin")).unwrap(),
             vec![0u8; 3000]
         );
+    }
+
+    #[test]
+    fn single_frame_file_without_shared_dir_is_rejected() {
+        assert!(Reassembler::new(None).save_file("f.bin", b"x").is_err());
     }
 
     #[test]
