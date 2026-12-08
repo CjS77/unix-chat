@@ -326,10 +326,6 @@ impl<P: rustyline::ExternalPrinter> Inbox<'_, P> {
     }
 
     fn handle_frame(&mut self, msg_type: MessageType, data: &[u8]) {
-        if let MessageType::Unknown(t) = msg_type {
-            self.notice(format!("Received unknown message type 0x{t:04X}, ignoring"));
-            return;
-        }
         match crypto::decrypt(self.key, data) {
             Ok((sender, payload)) => self.handle_message(msg_type, &sender, payload),
             Err(e) => self.notice(format!("Decryption error: {e}")),
