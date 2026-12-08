@@ -46,10 +46,13 @@ pub enum Event {
 const MAX_FILENAME_BYTES: usize = 255;
 
 /// Build the `[u16 BE name_len][name]` header of a file payload; the inverse of `parse_file_header`.
-/// Fails if the name does not fit the u16 length prefix.
+/// Fails if the name exceeds `MAX_FILENAME_BYTES`, which the receiver would reject anyway.
 pub fn encode_file_header(name: &str) -> Result<Vec<u8>> {
-    let len =
-        u16::try_from(name.len()).map_err(|_| ChatError::Protocol("filename too long".into()))?;
+    if name.len() > MAX_FILENAME_BYTES {
+        return Err(ChatError::Protocol("filename too long".into()));
+    }
+    // Cannot truncate: MAX_FILENAME_BYTES fits in a u16.
+    let len = name.len() as u16;
     Ok([&len.to_be_bytes()[..], name.as_bytes()].concat())
 }
 
@@ -841,7 +844,18 @@ mod tests {
 
     #[test]
     fn parse_file_header_rejects_overlong_name() {
-        assert!(parse_file_header(&file_payload(&"a".repeat(256), b"")).is_err());
+        // Built by hand: encode_file_header refuses names this long.
+        let raw_header =
+            |name: &str| [&(name.len() as u16).to_be_bytes()[..], name.as_bytes()].concat();
+        assert!(parse_file_header(&raw_header(&"a".repeat(256))).is_err());
+        assert!(parse_file_header(&raw_header(&"é".repeat(128))).is_err());
         assert!(parse_file_header(&file_payload(&"a".repeat(255), b"")).is_ok());
+    }
+
+    #[test]
+    fn encode_file_header_rejects_overlong_name() {
+        assert!(encode_file_header(&"a".repeat(256)).is_err());
+        assert!(encode_file_header(&"é".repeat(128)).is_err());
+        assert!(encode_file_header(&"a".repeat(255)).is_ok());
     }
 }
