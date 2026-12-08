@@ -230,6 +230,13 @@ fn broadcast_pubkey(outbox: &mut Outbox<UnixStream>) {
 
 /// Strip control characters that could manipulate the terminal.
 /// Preserves printable ASCII, newlines, and valid multi-byte UTF-8.
+/// Every system notice passes through here, so text from a peer (filenames inside error messages)
+/// cannot inject terminal escape sequences.
+fn format_notice(msg: &str) -> String {
+    let safe = sanitize_for_terminal(msg);
+    format!("{COLOR_SYSTEM}{safe}{COLOR_RESET}")
+}
+
 fn sanitize_for_terminal(input: &str) -> String {
     input
         .chars()
@@ -303,9 +310,7 @@ struct Inbox<'a, P: rustyline::ExternalPrinter> {
 
 impl<P: rustyline::ExternalPrinter> Inbox<'_, P> {
     fn notice(&mut self, msg: impl std::fmt::Display) {
-        let _ = self
-            .printer
-            .print(format!("{COLOR_SYSTEM}{msg}{COLOR_RESET}"));
+        let _ = self.printer.print(format_notice(&msg.to_string()));
     }
 
     fn handle_frame(&mut self, msg_type: MessageType, data: &[u8]) {
@@ -556,5 +561,15 @@ mod tests {
     #[test]
     fn strips_del() {
         assert_eq!(sanitize_for_terminal("abc\x7fdef"), "abcdef");
+    }
+
+    #[test]
+    fn format_notice_strips_escape() {
+        let out = format_notice("bad \x1b[31mname");
+        let inner = out
+            .strip_prefix(COLOR_SYSTEM)
+            .and_then(|s| s.strip_suffix(COLOR_RESET))
+            .unwrap();
+        assert!(!inner.contains('\x1b'));
     }
 }

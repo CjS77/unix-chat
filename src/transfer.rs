@@ -41,6 +41,10 @@ pub enum Event {
     },
 }
 
+/// Longest basename most filesystems accept (NAME_MAX). Rejecting longer names up front makes a
+/// chunked transfer fail at its first chunk rather than after the whole file has arrived.
+const MAX_FILENAME_BYTES: usize = 255;
+
 /// Build the `[u16 BE name_len][name]` header of a file payload; the inverse of `parse_file_header`.
 /// Fails if the name does not fit the u16 length prefix.
 pub fn encode_file_header(name: &str) -> Result<Vec<u8>> {
@@ -62,6 +66,7 @@ pub fn parse_file_header(payload: &[u8]) -> Result<(String, usize)> {
         std::str::from_utf8(name_bytes).map_err(|_| malformed("invalid filename encoding"))?;
     // Only the basename is used, which rules out path traversal.
     match Path::new(name).file_name().and_then(|n| n.to_str()) {
+        Some(n) if n.len() > MAX_FILENAME_BYTES => Err(malformed("filename too long")),
         Some(n) if !n.is_empty() && n != ".." && n != "." => Ok((n.to_string(), header_len)),
         _ => Err(malformed("invalid filename")),
     }
@@ -832,5 +837,11 @@ mod tests {
         assert_eq!(r.accept("alice", &abort).unwrap(), Event::Cancelled);
         assert!(part_files(dir.path()).is_empty());
         assert_eq!(r.accept("alice", &abort).unwrap(), Event::Pending);
+    }
+
+    #[test]
+    fn parse_file_header_rejects_overlong_name() {
+        assert!(parse_file_header(&file_payload(&"a".repeat(256), b"")).is_err());
+        assert!(parse_file_header(&file_payload(&"a".repeat(255), b"")).is_ok());
     }
 }
