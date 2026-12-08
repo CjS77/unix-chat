@@ -7,12 +7,14 @@
 //! `[u64 BE transfer_id][u16 BE inner msg_type][u64 BE total_size][u32 BE chunk_index][data...]`
 
 use std::io::{Read, Write};
+use std::sync::atomic::AtomicBool;
 
 use rand::RngCore;
 
 use crate::crypto;
 use crate::error::{ChatError, Result};
 use crate::protocol::{self, MAX_MESSAGE_SIZE, MessageType};
+use crate::signal;
 
 /// Size of the header that precedes the data in every chunk.
 pub const CHUNK_HEADER_LEN: usize = 8 + 2 + 8 + 4;
@@ -74,10 +76,21 @@ impl<'a> ChunkedMessage<'a> {
     }
 }
 
+/// How a send ended when it did not fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendOutcome {
+    /// The whole payload was sent.
+    Complete,
+    /// The payload was sent, but the source held more than `total_size` bytes; the extra bytes were not sent.
+    SourceGrew,
+    /// The cancel flag was set before the payload was finished. Receivers were told to drop any partial transfer.
+    Cancelled,
+}
+
 /// Encrypt and send `total_size` bytes read from `reader` as a message of type `msg_type`.
 ///
 /// A payload that fits in one frame is sent as a plain frame of `msg_type`. Anything larger is streamed from `reader` as a
-/// series of `Chunked` frames, so at most one chunk is held in memory at a time.
+/// series of `Chunked` frames, so at most one chunk is held in memory at a time. `cancel` is checked before each chunk.
 pub fn send_payload(
     stream: &mut impl Write,
     key: &[u8; 32],
@@ -85,12 +98,54 @@ pub fn send_payload(
     msg_type: MessageType,
     mut reader: impl Read,
     total_size: u64,
-) -> Result<()> {
+    cancel: &AtomicBool,
+) -> Result<SendOutcome> {
     if total_size <= MAX_SINGLE_PAYLOAD as u64 {
         let payload = read_exactly(&mut reader, total_size as usize)?;
-        return send_frame(stream, key, username, msg_type, &payload);
+        send_frame(stream, key, username, msg_type, &payload)?;
+        return outcome_for(&mut reader).map_err(Into::into);
     }
-    send_chunked(stream, key, username, msg_type, reader, total_size)
+    send_chunked(stream, key, username, msg_type, reader, total_size, cancel)
+}
+
+/// Sends the chunks of one transfer and remembers how many have gone out.
+struct ChunkSender<'a, W: Write> {
+    stream: &'a mut W,
+    key: &'a [u8; 32],
+    username: &'a str,
+    msg_type: MessageType,
+    transfer_id: u64,
+    total_size: u64,
+    next_chunk: u32,
+}
+
+impl<W: Write> ChunkSender<'_, W> {
+    fn send(&mut self, data: &[u8]) -> Result<()> {
+        let chunk = ChunkedMessage {
+            transfer_id: self.transfer_id,
+            msg_type: self.msg_type,
+            total_size: self.total_size,
+            chunk: self.next_chunk,
+            data,
+        };
+        send_frame(
+            self.stream,
+            self.key,
+            self.username,
+            MessageType::Chunked,
+            &chunk.encode(),
+        )?;
+        self.next_chunk += 1;
+        Ok(())
+    }
+
+    /// Tell receivers to drop the transfer by sending an empty chunk in the next index. Nothing is sent if chunk 0 has not
+    /// gone out, because receivers do not know the transfer yet.
+    fn abort(&mut self) {
+        if self.next_chunk > 0 {
+            let _ = self.send(&[]);
+        }
+    }
 }
 
 fn send_chunked(
@@ -100,26 +155,50 @@ fn send_chunked(
     msg_type: MessageType,
     mut reader: impl Read,
     total_size: u64,
-) -> Result<()> {
+    cancel: &AtomicBool,
+) -> Result<SendOutcome> {
     if total_size > MAX_TRANSFER_SIZE {
         return Err(ChatError::Protocol(format!(
             "message too large: {total_size} bytes (max {MAX_TRANSFER_SIZE})"
         )));
     }
-    let transfer_id = rand::rng().next_u64();
+    let mut sender = ChunkSender {
+        stream,
+        key,
+        username,
+        msg_type,
+        transfer_id: rand::rng().next_u64(),
+        total_size,
+        next_chunk: 0,
+    };
     let chunk_len = MAX_CHUNK_DATA as u64;
-    (0..total_size.div_ceil(chunk_len)).try_for_each(|index| {
-        let len = chunk_len.min(total_size - index * chunk_len) as usize;
-        let data = read_exactly(&mut reader, len)?;
-        let chunk = ChunkedMessage {
-            transfer_id,
-            msg_type,
-            total_size,
-            // Bounded by MAX_TRANSFER_SIZE / MAX_CHUNK_DATA, far below u32::MAX.
-            chunk: index as u32,
-            data: &data,
-        };
-        send_frame(stream, key, username, MessageType::Chunked, &chunk.encode())
+    // Stops at the first chunk that is not a plain success: a cancel or an error.
+    let stopped = (0..total_size.div_ceil(chunk_len))
+        .map(|index| {
+            if signal::shutdown_requested(cancel) {
+                return Ok(SendOutcome::Cancelled);
+            }
+            let len = chunk_len.min(total_size - index * chunk_len) as usize;
+            sender
+                .send(&read_exactly(&mut reader, len)?)
+                .map(|()| SendOutcome::Complete)
+        })
+        .find(|step| !matches!(step, Ok(SendOutcome::Complete)));
+    match stopped {
+        None => outcome_for(&mut reader).map_err(Into::into),
+        Some(step) => {
+            sender.abort();
+            step
+        }
+    }
+}
+
+/// `SourceGrew` if `reader` still has data after the announced size was read.
+fn outcome_for(reader: &mut impl Read) -> std::io::Result<SendOutcome> {
+    let mut extra = [0u8; 1];
+    Ok(match reader.read(&mut extra)? {
+        0 => SendOutcome::Complete,
+        _ => SendOutcome::SourceGrew,
     })
 }
 
@@ -149,6 +228,7 @@ fn read_exactly(reader: &mut impl Read, len: usize) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+    use std::sync::atomic::Ordering;
 
     const KEY: [u8; 32] = [7u8; 32];
 
@@ -169,6 +249,7 @@ mod tests {
             MessageType::File,
             payload,
             payload.len() as u64,
+            &AtomicBool::new(false),
         )
         .unwrap();
         frames(wire)
@@ -247,6 +328,7 @@ mod tests {
             MessageType::File,
             payload.as_slice(),
             payload.len() as u64,
+            &AtomicBool::new(false),
         )
         .unwrap();
         let mut cursor = Cursor::new(wire);
@@ -266,7 +348,8 @@ mod tests {
                 "alice",
                 MessageType::File,
                 payload.as_slice(),
-                claimed
+                claimed,
+                &AtomicBool::new(false)
             )
             .is_err()
         );
@@ -282,8 +365,132 @@ mod tests {
             MessageType::File,
             std::io::empty(),
             MAX_TRANSFER_SIZE + 1,
+            &AtomicBool::new(false),
         );
         assert!(result.is_err());
         assert!(wire.is_empty());
+    }
+
+    /// A reader that raises `flag` once `limit` bytes have been read, to cancel a send midway.
+    struct CancelAfter<'a> {
+        data: Cursor<Vec<u8>>,
+        limit: u64,
+        flag: &'a AtomicBool,
+    }
+
+    impl Read for CancelAfter<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.data.read(buf)?;
+            if self.data.position() >= self.limit {
+                self.flag.store(true, Ordering::Relaxed);
+            }
+            Ok(n)
+        }
+    }
+
+    fn send_cancelling_after(
+        limit: u64,
+        payload_len: usize,
+    ) -> (SendOutcome, Vec<(MessageType, Vec<u8>)>) {
+        let cancel = AtomicBool::new(false);
+        let reader = CancelAfter {
+            data: Cursor::new(vec![9u8; payload_len]),
+            limit,
+            flag: &cancel,
+        };
+        let mut wire = Vec::new();
+        let outcome = send_payload(
+            &mut wire,
+            &KEY,
+            "alice",
+            MessageType::File,
+            reader,
+            payload_len as u64,
+            &cancel,
+        )
+        .unwrap();
+        (outcome, frames(wire))
+    }
+
+    #[test]
+    fn cancel_after_first_chunk_stops_and_sends_abort() {
+        let (outcome, sent) = send_cancelling_after(MAX_CHUNK_DATA as u64, MAX_CHUNK_DATA * 3);
+        assert_eq!(outcome, SendOutcome::Cancelled);
+        let chunks: Vec<_> = sent
+            .iter()
+            .map(|(_, d)| ChunkedMessage::decode(d).unwrap())
+            .collect();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].data.len(), MAX_CHUNK_DATA);
+        assert!(chunks[1].data.is_empty());
+        assert_eq!(chunks[1].chunk, 1);
+        assert_eq!(chunks[1].transfer_id, chunks[0].transfer_id);
+    }
+
+    #[test]
+    fn cancel_before_first_chunk_sends_nothing() {
+        let payload = vec![0u8; MAX_CHUNK_DATA * 2];
+        let mut wire = Vec::new();
+        let outcome = send_payload(
+            &mut wire,
+            &KEY,
+            "alice",
+            MessageType::File,
+            payload.as_slice(),
+            payload.len() as u64,
+            &AtomicBool::new(true),
+        );
+        assert_eq!(outcome.unwrap(), SendOutcome::Cancelled);
+        assert!(wire.is_empty());
+    }
+
+    #[test]
+    fn failure_after_first_chunk_sends_abort() {
+        let payload = vec![0u8; MAX_CHUNK_DATA + 10];
+        let mut wire = Vec::new();
+        let claimed = (MAX_CHUNK_DATA * 2) as u64;
+        let result = send_payload(
+            &mut wire,
+            &KEY,
+            "alice",
+            MessageType::File,
+            payload.as_slice(),
+            claimed,
+            &AtomicBool::new(false),
+        );
+        assert!(result.is_err());
+        let sent = frames(wire);
+        let last = ChunkedMessage::decode(&sent.last().unwrap().1)
+            .unwrap()
+            .data
+            .len();
+        assert_eq!((sent.len(), last), (2, 0));
+    }
+
+    #[test]
+    fn source_that_grew_is_reported() {
+        let payload = vec![1u8; MAX_CHUNK_DATA + 10];
+        let mut wire = Vec::new();
+        let announced = (MAX_CHUNK_DATA + 5) as u64;
+        let outcome = send_payload(
+            &mut wire,
+            &KEY,
+            "a",
+            MessageType::File,
+            payload.as_slice(),
+            announced,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(outcome.unwrap(), SendOutcome::SourceGrew);
+        let small = send_payload(
+            &mut Vec::new(),
+            &KEY,
+            "a",
+            MessageType::File,
+            &b"abc"[..],
+            2,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(small.unwrap(), SendOutcome::SourceGrew);
     }
 }

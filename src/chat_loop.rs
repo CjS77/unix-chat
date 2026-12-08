@@ -6,10 +6,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use crate::chunking::{self, ChunkedMessage};
+use crate::chunking::{self, ChunkedMessage, SendOutcome};
 use crate::completer::ChatCompleter;
 use crate::config;
 use crate::crypto;
+use crate::error::ChatError;
 use crate::protocol;
 use crate::protocol::MessageType;
 use crate::signal;
@@ -108,14 +109,14 @@ fn stdin_writer(
                 rl.add_history_entry(&line).ok();
 
                 match slash_commands::try_execute(&line, username) {
-                    Action::Continue => print_message(&mut stream, key, username, &line),
+                    Action::Continue => print_message(&mut stream, key, username, &line, shutdown),
                     Action::Handled => continue,
                     Action::Quit => break,
                     Action::ShareFile(filename) => {
-                        send_file(&mut stream, key, username, topic, &filename);
+                        send_file(&mut stream, key, username, topic, &filename, shutdown);
                     }
                     Action::BroadcastPubkey => {
-                        broadcast_pubkey(&mut stream, key, username);
+                        broadcast_pubkey(&mut stream, key, username, shutdown);
                     }
                 }
             }
@@ -132,21 +133,48 @@ fn stdin_writer(
     let _ = stream.shutdown(std::net::Shutdown::Both);
 }
 
-fn print_message(stream: &mut UnixStream, key: &[u8; 32], username: &str, line: &str) {
+fn print_message(
+    stream: &mut UnixStream,
+    key: &[u8; 32],
+    username: &str,
+    line: &str,
+    cancel: &AtomicBool,
+) {
     // Print own message locally (move cursor up to overwrite the prompt line)
     print!("\x1b[A\x1b[2K");
     println!("{COLOR_SELF}{username}> {line}{COLOR_RESET}");
 
     let bytes = line.as_bytes();
-    if let Err(e) = chunking::send_payload(
+    let sent = chunking::send_payload(
         stream,
         key,
         username,
         MessageType::Text,
         bytes,
         bytes.len() as u64,
-    ) {
-        eprintln!("{COLOR_SYSTEM}Send error: {e}{COLOR_RESET}");
+        cancel,
+    );
+    report_send(sent, "message");
+}
+
+/// Print the problem, if any, with a send. Returns true when the whole payload went out.
+fn report_send(sent: Result<SendOutcome, ChatError>, what: &str) -> bool {
+    match sent {
+        Ok(SendOutcome::Complete) => true,
+        Ok(SendOutcome::SourceGrew) => {
+            eprintln!(
+                "{COLOR_SYSTEM}Warning: the {what} grew while it was being sent; only the original size was sent{COLOR_RESET}"
+            );
+            true
+        }
+        Ok(SendOutcome::Cancelled) => {
+            eprintln!("{COLOR_SYSTEM}Sending the {what} was cancelled{COLOR_RESET}");
+            false
+        }
+        Err(e) => {
+            eprintln!("{COLOR_SYSTEM}Send error: {e}{COLOR_RESET}");
+            false
+        }
     }
 }
 
@@ -156,6 +184,7 @@ fn send_file(
     username: &str,
     _topic: &str,
     filename: &str,
+    cancel: &AtomicBool,
 ) {
     let path = Path::new(filename);
     let basename = match path.file_name().and_then(|n| n.to_str()) {
@@ -195,17 +224,21 @@ fn send_file(
     }
 
     let reader = Cursor::new(header).chain(BufReader::new(file));
-    if let Err(e) =
-        chunking::send_payload(stream, key, username, MessageType::File, reader, total_size)
-    {
-        eprintln!("{COLOR_SYSTEM}Send error: {e}{COLOR_RESET}");
-        return;
+    let sent = chunking::send_payload(
+        stream,
+        key,
+        username,
+        MessageType::File,
+        reader,
+        total_size,
+        cancel,
+    );
+    if report_send(sent, "file") {
+        println!("{COLOR_SYSTEM}[you shared {basename}]{COLOR_RESET}");
     }
-
-    println!("{COLOR_SYSTEM}[you shared {basename}]{COLOR_RESET}");
 }
 
-fn broadcast_pubkey(stream: &mut UnixStream, key: &[u8; 32], username: &str) {
+fn broadcast_pubkey(stream: &mut UnixStream, key: &[u8; 32], username: &str, cancel: &AtomicBool) {
     let pub_key_path = match config::ssh_pub_key_path() {
         Ok(p) => p,
         Err(e) => {
@@ -233,13 +266,11 @@ fn broadcast_pubkey(stream: &mut UnixStream, key: &[u8; 32], username: &str) {
         MessageType::PubkeyBroadcast,
         pubkey_bytes.as_slice(),
         total_size,
+        cancel,
     );
-    if let Err(e) = sent {
-        eprintln!("{COLOR_SYSTEM}Send error: {e}{COLOR_RESET}");
-        return;
+    if report_send(sent, "public key") {
+        println!("{COLOR_SYSTEM}[public key broadcast sent]{COLOR_RESET}");
     }
-
-    println!("{COLOR_SYSTEM}[public key broadcast sent]{COLOR_RESET}");
 }
 
 /// Strip control characters that could manipulate the terminal.
@@ -392,6 +423,9 @@ impl<P: rustyline::ExternalPrinter> Inbox<'_, P> {
                     "[{safe_sender} is sharing {safe_name} ({})...]",
                     format_size(total)
                 ));
+            }
+            Ok(Event::Cancelled) => {
+                self.notice(format!("Transfer from {safe_sender} was cancelled"))
             }
             Ok(Event::FileReceived { name, path }) => self.announce_file(sender, &name, &path),
             Ok(Event::MessageReceived { msg_type, payload }) => {

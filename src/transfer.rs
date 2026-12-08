@@ -27,6 +27,8 @@ pub enum Event {
     FileStarted { name: String, total: u64 },
     /// A file arrived in full and was saved at `path`.
     FileReceived { name: String, path: PathBuf },
+    /// The sender abandoned a transfer this receiver was following; its partial data is gone.
+    Cancelled,
     /// A non-file message arrived in full.
     MessageReceived {
         msg_type: MessageType,
@@ -110,6 +112,7 @@ impl Reassembler {
         let key = (sender.to_string(), chunk.transfer_id);
         let result = match chunk.chunk {
             0 => self.start(&key, chunk),
+            _ if chunk.data.is_empty() => Ok(self.cancel(&key)),
             _ if self.pending.contains_key(&key) => self.resume(&key, chunk),
             _ => Ok(Event::Pending),
         };
@@ -117,6 +120,15 @@ impl Reassembler {
             self.pending.remove(&key);
         }
         result
+    }
+
+    /// An empty chunk after chunk 0 is the sender's signal that it gave up on the transfer. Dropping the transfer deletes
+    /// its partial file. An abort for a transfer this receiver is not following is ignored.
+    fn cancel(&mut self, key: &(String, u64)) -> Event {
+        match self.pending.remove(key) {
+            Some(_) => Event::Cancelled,
+            None => Event::Pending,
+        }
     }
 
     /// Drop any transfer `sender` has in progress. A sender sends one message at a time, so once it sends anything else
@@ -651,5 +663,28 @@ mod tests {
         assert!(parse_file_header(&file_payload("..", b"")).is_err());
         assert!(parse_file_header(&[0u8]).is_err());
         assert!(parse_file_header(&[0u8, 10, b'a']).is_err());
+    }
+
+    #[test]
+    fn abort_chunk_drops_transfer_and_deletes_part_file() {
+        let (dir, mut r) = setup();
+        let payload = file_payload("a.bin", &[5u8; 100]);
+        let first = ChunkedMessage {
+            transfer_id: 7,
+            msg_type: MessageType::File,
+            total_size: payload.len() as u64 + 50,
+            chunk: 0,
+            data: &payload,
+        };
+        r.accept("alice", &first).unwrap();
+        assert_eq!(part_files(dir.path()).len(), 1);
+        let abort = ChunkedMessage {
+            chunk: 1,
+            data: &[],
+            ..first
+        };
+        assert_eq!(r.accept("alice", &abort).unwrap(), Event::Cancelled);
+        assert!(part_files(dir.path()).is_empty());
+        assert_eq!(r.accept("alice", &abort).unwrap(), Event::Pending);
     }
 }

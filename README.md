@@ -71,6 +71,12 @@ different senders may interleave and are told apart by sender and transfer ID. A
 if the transfer fails, the sender starts another message, or the receiver exits. Messages that fit in one frame are sent as before, so
 older clients still receive them.
 
+A sender that gives up on a transfer after chunk 0 (Ctrl-C, a read error, a socket error) sends one more chunk with the same transfer
+ID, the next chunk index, and **no data**. Receivers drop that transfer and delete its `.part` file. Data-less chunks are otherwise
+never sent, and a client that predates the abort chunk already rejects them as invalid and drops the transfer, so it is not confused.
+Nothing is sent if the sender stops before chunk 0. A sender checks for Ctrl-C between chunks, and warns if the source held more
+data than the announced size.
+
 **Plaintext format** (before encryption): `[1 byte: username length][username bytes][message body]`
 
 **File payload format**: `[2 bytes BE: filename length][filename bytes][file content]`
