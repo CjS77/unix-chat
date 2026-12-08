@@ -1,7 +1,8 @@
 //! Receiving side of chunked messages, plus the file-saving helpers shared with single-frame file transfers.
 //!
 //! A chunked `File` message is spooled to a hidden `.part` file in the shared directory as its chunks arrive, then renamed
-//! into place once complete; memory use stays at one chunk. Text and public-key messages are rebuilt in memory under a smaller cap; other inner types (`Chunked`, unknown) are refused.
+//! into place once complete; memory use stays at one chunk. Text and public-key messages are rebuilt in memory under a smaller cap;
+//! other inner types (`Chunked`, unknown) are refused.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -739,7 +740,12 @@ mod tests {
                     chunk: 0,
                     data: b"t",
                 };
-                assert!(r.accept("alice", &chunk).is_err());
+                assert!(
+                    r.accept("alice", &chunk)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("cannot be chunked")
+                );
             });
     }
 
