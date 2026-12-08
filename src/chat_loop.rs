@@ -1,11 +1,12 @@
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufReader, Cursor, Read};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
+use crate::chunking::{self, ChunkedMessage};
 use crate::completer::ChatCompleter;
 use crate::config;
 use crate::crypto;
@@ -14,6 +15,7 @@ use crate::protocol::MessageType;
 use crate::signal;
 use crate::slash_commands;
 use crate::slash_commands::Action;
+use crate::transfer::{self, Event};
 use rustyline::Editor;
 use rustyline::error::ReadlineError;
 use rustyline::history::DefaultHistory;
@@ -135,16 +137,16 @@ fn print_message(stream: &mut UnixStream, key: &[u8; 32], username: &str, line: 
     print!("\x1b[A\x1b[2K");
     println!("{COLOR_SELF}{username}> {line}{COLOR_RESET}");
 
-    let encrypted = match crypto::encrypt(key, username, line.as_bytes()) {
-        Ok(data) => data,
-        Err(e) => {
-            eprintln!("{COLOR_SYSTEM}Encryption error: {e}{COLOR_RESET}");
-            return;
-        }
-    };
-
-    if let Err(e) = protocol::write_message(stream, MessageType::Text, &encrypted) {
-        eprintln!("{e}");
+    let bytes = line.as_bytes();
+    if let Err(e) = chunking::send_payload(
+        stream,
+        key,
+        username,
+        MessageType::Text,
+        bytes,
+        bytes.len() as u64,
+    ) {
+        eprintln!("{COLOR_SYSTEM}Send error: {e}{COLOR_RESET}");
     }
 }
 
@@ -164,8 +166,8 @@ fn send_file(
         }
     };
 
-    let content = match std::fs::read(path) {
-        Ok(data) => data,
+    let (file, file_len) = match File::open(path).and_then(|f| f.metadata().map(|m| (f, m.len()))) {
+        Ok(opened) => opened,
         Err(e) => {
             eprintln!("{COLOR_SYSTEM}Cannot read '{filename}': {e}{COLOR_RESET}");
             return;
@@ -173,26 +175,29 @@ fn send_file(
     };
 
     let basename_bytes = basename.as_bytes();
-    if basename_bytes.len() > u16::MAX as usize {
+    let Ok(name_len) = u16::try_from(basename_bytes.len()) else {
         eprintln!("{COLOR_SYSTEM}Filename too long{COLOR_RESET}");
         return;
-    }
-
-    // Build file payload: [u16 BE filename_len][filename][content]
-    let mut payload = Vec::with_capacity(2 + basename_bytes.len() + content.len());
-    payload.extend_from_slice(&(basename_bytes.len() as u16).to_be_bytes());
-    payload.extend_from_slice(basename_bytes);
-    payload.extend_from_slice(&content);
-
-    let encrypted = match crypto::encrypt(key, username, &payload) {
-        Ok(data) => data,
-        Err(e) => {
-            eprintln!("{COLOR_SYSTEM}Encryption error: {e}{COLOR_RESET}");
-            return;
-        }
     };
 
-    if let Err(e) = protocol::write_message(stream, MessageType::File, &encrypted) {
+    // File payload: [u16 BE filename_len][filename][content], streamed from disk so large files are never held in memory.
+    let header: Vec<u8> = name_len
+        .to_be_bytes()
+        .into_iter()
+        .chain(basename_bytes.iter().copied())
+        .collect();
+    let total_size = header.len() as u64 + file_len;
+    if total_size > chunking::MAX_SINGLE_PAYLOAD as u64 {
+        println!(
+            "{COLOR_SYSTEM}[sharing {basename} ({})...]{COLOR_RESET}",
+            format_size(total_size)
+        );
+    }
+
+    let reader = Cursor::new(header).chain(BufReader::new(file));
+    if let Err(e) =
+        chunking::send_payload(stream, key, username, MessageType::File, reader, total_size)
+    {
         eprintln!("{COLOR_SYSTEM}Send error: {e}{COLOR_RESET}");
         return;
     }
@@ -220,15 +225,16 @@ fn broadcast_pubkey(stream: &mut UnixStream, key: &[u8; 32], username: &str) {
         }
     };
 
-    let encrypted = match crypto::encrypt(key, username, &pubkey_bytes) {
-        Ok(data) => data,
-        Err(e) => {
-            eprintln!("{COLOR_SYSTEM}Encryption error: {e}{COLOR_RESET}");
-            return;
-        }
-    };
-
-    if let Err(e) = protocol::write_message(stream, MessageType::PubkeyBroadcast, &encrypted) {
+    let total_size = pubkey_bytes.len() as u64;
+    let sent = chunking::send_payload(
+        stream,
+        key,
+        username,
+        MessageType::PubkeyBroadcast,
+        pubkey_bytes.as_slice(),
+        total_size,
+    );
+    if let Err(e) = sent {
         eprintln!("{COLOR_SYSTEM}Send error: {e}{COLOR_RESET}");
         return;
     }
@@ -251,9 +257,17 @@ fn socket_reader(
     own_username: &str,
     topic: &str,
     shutdown: &AtomicBool,
-    mut printer: impl rustyline::ExternalPrinter,
+    printer: impl rustyline::ExternalPrinter,
 ) {
     let mut reader = std::io::BufReader::new(stream);
+    let shared_dir = shared_dir(topic);
+    let mut inbox = Inbox {
+        key,
+        own_username,
+        reassembler: transfer::Reassembler::new(shared_dir.clone()),
+        shared_dir,
+        printer,
+    };
 
     loop {
         if signal::shutdown_requested(shutdown) {
@@ -261,53 +275,14 @@ fn socket_reader(
         }
 
         match protocol::read_message(&mut reader) {
-            Ok(Some((MessageType::Text, data))) => match crypto::decrypt(key, &data) {
-                Ok((sender, message)) => {
-                    let msg_str = String::from_utf8_lossy(&message);
-                    let safe_msg = sanitize_for_terminal(&msg_str);
-                    let safe_sender = sanitize_for_terminal(&sender);
-                    let color = if sender == own_username {
-                        COLOR_SELF
-                    } else {
-                        COLOR_PEER
-                    };
-                    let _ = printer.print(format!("{color}{safe_sender}> {safe_msg}{COLOR_RESET}"));
-                }
-                Err(e) => {
-                    let _ =
-                        printer.print(format!("{COLOR_SYSTEM}Decryption error: {e}{COLOR_RESET}"));
-                }
-            },
-            Ok(Some((MessageType::File, data))) => match crypto::decrypt(key, &data) {
-                Ok((sender, file_payload)) => {
-                    handle_received_file(&sender, &file_payload, topic, &mut printer);
-                }
-                Err(e) => {
-                    let _ =
-                        printer.print(format!("{COLOR_SYSTEM}Decryption error: {e}{COLOR_RESET}"));
-                }
-            },
-            Ok(Some((MessageType::PubkeyBroadcast, data))) => match crypto::decrypt(key, &data) {
-                Ok((sender, pubkey_bytes)) => {
-                    handle_received_pubkey(&sender, &pubkey_bytes, &mut printer);
-                }
-                Err(e) => {
-                    let _ =
-                        printer.print(format!("{COLOR_SYSTEM}Decryption error: {e}{COLOR_RESET}"));
-                }
-            },
-            Ok(Some((MessageType::Unknown(t), _))) => {
-                let _ = printer.print(format!(
-                    "{COLOR_SYSTEM}Received unknown message type 0x{t:04X}, ignoring{COLOR_RESET}"
-                ));
-            }
+            Ok(Some((msg_type, data))) => inbox.handle_frame(msg_type, &data),
             Ok(None) => break, // Clean disconnect
             Err(e) => {
                 if !signal::shutdown_requested(shutdown) {
                     if e.to_string().contains("Interrupted") {
                         continue;
                     }
-                    let _ = printer.print(format!("{COLOR_SYSTEM}Read error: {e}{COLOR_RESET}"));
+                    inbox.notice(format!("Read error: {e}"));
                 }
                 break;
             }
@@ -315,121 +290,127 @@ fn socket_reader(
     }
 }
 
-/// Create a new file that does not overwrite any existing file.
-/// Tries `name`, then `stem-1.ext`, `stem-2.ext`, etc.
-/// Uses `create_new` (O_EXCL) so the creation is race-free.
-fn create_unique_file(dir: &Path, name: &str) -> Option<(File, std::path::PathBuf)> {
-    let path = dir.join(name);
-    if let Ok(f) = File::create_new(&path) {
-        return Some((f, path));
-    }
-    let stem = Path::new(name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(name);
-    let ext = Path::new(name).extension().and_then(|s| s.to_str());
-    for n in 1..1000u32 {
-        let candidate = match ext {
-            Some(e) => format!("{stem}-{n}.{e}"),
-            None => format!("{stem}-{n}"),
-        };
-        let path = dir.join(&candidate);
-        if let Ok(f) = File::create_new(&path) {
-            return Some((f, path));
-        }
-    }
-    None
+/// Directory where files shared in `topic` are saved: `~/unix-chat/shared/<topic>`.
+fn shared_dir(topic: &str) -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| {
+        Path::new(&home)
+            .join("unix-chat")
+            .join("shared")
+            .join(topic)
+    })
 }
 
-fn handle_received_file(
-    sender: &str,
-    payload: &[u8],
-    topic: &str,
-    printer: &mut impl rustyline::ExternalPrinter,
-) {
-    if payload.len() < 2 {
-        let _ = printer.print(format!(
-            "{COLOR_SYSTEM}Malformed file message: too short{COLOR_RESET}"
-        ));
-        return;
+/// Render a byte count for display, e.g. `512 KiB` or `48.3 MiB`.
+fn format_size(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    match bytes {
+        b if b < 1024 * 1024 => format!("{} KiB", b.div_ceil(1024)),
+        b => format!("{:.1} MiB", b as f64 / MIB),
+    }
+}
+
+/// Decrypts incoming frames and acts on them, reassembling chunked messages along the way.
+struct Inbox<'a, P: rustyline::ExternalPrinter> {
+    key: &'a [u8; 32],
+    own_username: &'a str,
+    shared_dir: Option<PathBuf>,
+    reassembler: transfer::Reassembler,
+    printer: P,
+}
+
+impl<P: rustyline::ExternalPrinter> Inbox<'_, P> {
+    fn notice(&mut self, msg: impl std::fmt::Display) {
+        let _ = self
+            .printer
+            .print(format!("{COLOR_SYSTEM}{msg}{COLOR_RESET}"));
     }
 
-    let filename_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
-    if payload.len() < 2 + filename_len {
-        let _ = printer.print(format!(
-            "{COLOR_SYSTEM}Malformed file message: filename truncated{COLOR_RESET}"
-        ));
-        return;
+    fn handle_frame(&mut self, msg_type: MessageType, data: &[u8]) {
+        if let MessageType::Unknown(t) = msg_type {
+            self.notice(format!("Received unknown message type 0x{t:04X}, ignoring"));
+            return;
+        }
+        match crypto::decrypt(self.key, data) {
+            Ok((sender, payload)) => self.handle_message(msg_type, &sender, payload),
+            Err(e) => self.notice(format!("Decryption error: {e}")),
+        }
     }
 
-    let filename = match std::str::from_utf8(&payload[2..2 + filename_len]) {
-        Ok(s) => s,
-        Err(_) => {
-            let _ = printer.print(format!(
-                "{COLOR_SYSTEM}Malformed file message: invalid filename encoding{COLOR_RESET}"
-            ));
-            return;
+    /// Act on a decrypted message, whether it arrived in one frame or was reassembled from chunks.
+    fn handle_message(&mut self, msg_type: MessageType, sender: &str, payload: Vec<u8>) {
+        if msg_type != MessageType::Chunked {
+            self.reassembler.forget_sender(sender);
         }
-    };
-
-    // Sanitize: use only the basename, reject path traversal
-    let safe_name = match Path::new(filename).file_name().and_then(|n| n.to_str()) {
-        Some(n) if !n.is_empty() && n != ".." && n != "." => n,
-        _ => {
-            let _ = printer.print(format!(
-                "{COLOR_SYSTEM}Received file with invalid name, ignoring{COLOR_RESET}"
-            ));
-            return;
+        match msg_type {
+            MessageType::Text => self.show_text(sender, &payload),
+            MessageType::File => self.save_file(sender, &payload),
+            MessageType::PubkeyBroadcast => {
+                handle_received_pubkey(sender, &payload, &mut self.printer)
+            }
+            MessageType::Chunked => self.handle_chunk(sender, &payload),
+            MessageType::Unknown(t) => {
+                self.notice(format!("Received unknown message type 0x{t:04X}, ignoring"))
+            }
         }
-    };
-
-    let content = &payload[2 + filename_len..];
-
-    let home = match std::env::var("HOME") {
-        Ok(h) => h,
-        Err(_) => {
-            let _ = printer.print(format!(
-                "{COLOR_SYSTEM}HOME not set, cannot save file{COLOR_RESET}"
-            ));
-            return;
-        }
-    };
-
-    let dir = Path::new(&home)
-        .join("unix-chat")
-        .join("shared")
-        .join(topic);
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        let _ = printer.print(format!(
-            "{COLOR_SYSTEM}Cannot create directory '{}': {e}{COLOR_RESET}",
-            dir.display()
-        ));
-        return;
     }
 
-    let (mut file, dest) = match create_unique_file(&dir, safe_name) {
-        Some(pair) => pair,
-        None => {
-            let _ = printer.print(format!(
-                "{COLOR_SYSTEM}Cannot create file '{safe_name}' in '{}'{COLOR_RESET}",
-                dir.display()
-            ));
-            return;
-        }
-    };
-    if let Err(e) = file.write_all(content) {
-        let _ = printer.print(format!(
-            "{COLOR_SYSTEM}Cannot write file '{}': {e}{COLOR_RESET}",
-            dest.display()
-        ));
-        return;
+    fn show_text(&mut self, sender: &str, message: &[u8]) {
+        let safe_msg = sanitize_for_terminal(&String::from_utf8_lossy(message));
+        let safe_sender = sanitize_for_terminal(sender);
+        let color = if sender == self.own_username {
+            COLOR_SELF
+        } else {
+            COLOR_PEER
+        };
+        let _ = self
+            .printer
+            .print(format!("{color}{safe_sender}> {safe_msg}{COLOR_RESET}"));
     }
 
-    let safe_sender = sanitize_for_terminal(sender);
-    let _ = printer.print(format!(
-        "{COLOR_SYSTEM}[{safe_sender} shared {safe_name} -> {}]{COLOR_RESET}",
-        dest.display()
-    ));
+    fn save_file(&mut self, sender: &str, payload: &[u8]) {
+        let Some(dir) = self.shared_dir.clone() else {
+            self.notice("HOME not set, cannot save file");
+            return;
+        };
+        let saved = transfer::parse_file_header(payload).and_then(|(name, header_len)| {
+            transfer::save_file(&dir, &name, &payload[header_len..]).map(|path| (name, path))
+        });
+        match saved {
+            Ok((name, path)) => self.announce_file(sender, &name, &path),
+            Err(e) => self.notice(format!(
+                "Cannot save file from {}: {e}",
+                sanitize_for_terminal(sender)
+            )),
+        }
+    }
+
+    fn handle_chunk(&mut self, sender: &str, payload: &[u8]) {
+        let safe_sender = sanitize_for_terminal(sender);
+        let event = ChunkedMessage::decode(payload)
+            .and_then(|chunk| self.reassembler.accept(sender, &chunk));
+        match event {
+            Ok(Event::Pending) => {}
+            Ok(Event::FileStarted { name, total }) => {
+                let safe_name = sanitize_for_terminal(&name);
+                self.notice(format!(
+                    "[{safe_sender} is sharing {safe_name} ({})...]",
+                    format_size(total)
+                ));
+            }
+            Ok(Event::FileReceived { name, path }) => self.announce_file(sender, &name, &path),
+            Ok(Event::MessageReceived { msg_type, payload }) => {
+                self.handle_message(msg_type, sender, payload)
+            }
+            Err(e) => self.notice(format!("Transfer from {safe_sender} failed: {e}")),
+        }
+    }
+
+    fn announce_file(&mut self, sender: &str, name: &str, path: &Path) {
+        let safe_sender = sanitize_for_terminal(sender);
+        let safe_name = sanitize_for_terminal(name);
+        let safe_path = sanitize_for_terminal(&path.display().to_string());
+        self.notice(format!("[{safe_sender} shared {safe_name} -> {safe_path}]"));
+    }
 }
 
 fn handle_received_pubkey(

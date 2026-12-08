@@ -49,10 +49,27 @@ Messages are framed as **type-tagged, length-prefixed** packets:
 |----------|---------|----------------------------------|
 | `0x0001` | Text    | Chat message                     |
 | `0x0002` | File    | File transfer (via `/share`)     |
+| `0x0003` | PubkeyBroadcast | Public key (via `/pubkey-broadcast`) |
+| `0x0004` | Chunked | One piece of a message too large for one frame |
 
 Unknown message types are preserved for forward compatibility.
 
-The maximum payload size is **1 MiB** (1,048,576 bytes).
+The maximum frame payload size is **1 MiB** (1,048,576 bytes). A message whose encrypted form would not fit in one frame is split into
+`Chunked` frames, each encrypted on its own:
+
+```
+[8 bytes: transfer ID (random, big-endian u64)]
+[2 bytes: inner message type (big-endian u16)]
+[8 bytes: total plaintext size (big-endian u64)]
+[4 bytes: chunk index, from 0 (big-endian u32)]
+[N bytes: data]
+```
+
+The chunk header is part of the encrypted plaintext, so it is authenticated. Chunks of one transfer arrive in order; chunks from
+different senders may interleave and are told apart by sender and transfer ID. A received file is written to a hidden
+`.<transfer-id>.part` file in the shared directory as chunks arrive, then renamed into place when complete. A partial file is deleted
+if the transfer fails, the sender starts another message, or the receiver exits. Messages that fit in one frame are sent as before, so
+older clients still receive them.
 
 **Plaintext format** (before encryption): `[1 byte: username length][username bytes][message body]`
 
@@ -240,7 +257,8 @@ Connected to alice!
   captured ciphertext.
 - **`--password` requires an environment variable** -- `--password` takes the name of an environment variable containing the password,
   not the password itself. This avoids leaking the password in process listings (`ps aux`).
-- **1 MiB message limit** -- individual messages and file transfers are capped at 1 MiB.
+- **Transfer size limits** -- frames are capped at 1 MiB; larger messages are sent in chunks. Shared files are capped at 4 GiB, and
+  other chunked messages at 16 MiB. Older clients ignore chunked frames, so they only receive files that fit in one frame.
 - **Socket creation race (TOCTOU)** -- a small window exists between removing a stale socket and binding a new one.  A local attacker
   who can write to the socket directory could theoretically exploit this to intercept connections. The window is very narrow and
   requires precise timing.

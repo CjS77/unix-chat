@@ -2,7 +2,8 @@ use std::io::{Read, Write};
 
 use crate::error::{ChatError, Result};
 
-const MAX_MESSAGE_SIZE: u32 = 1024 * 1024; // 1 MiB
+/// Largest payload a single frame may carry. Larger messages are split into `Chunked` frames.
+pub const MAX_MESSAGE_SIZE: u32 = 1024 * 1024; // 1 MiB
 
 /// Typed message discriminator. The relay forwards this opaquely.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10,6 +11,8 @@ pub enum MessageType {
     Text,
     File,
     PubkeyBroadcast,
+    /// One piece of a message too large for a single frame. See `crate::chunking`.
+    Chunked,
     Unknown(u16),
 }
 
@@ -19,6 +22,7 @@ impl MessageType {
             MessageType::Text => 0x0001,
             MessageType::File => 0x0002,
             MessageType::PubkeyBroadcast => 0x0003,
+            MessageType::Chunked => 0x0004,
             MessageType::Unknown(v) => v,
         }
     }
@@ -30,6 +34,7 @@ impl From<u16> for MessageType {
             0x0001 => MessageType::Text,
             0x0002 => MessageType::File,
             0x0003 => MessageType::PubkeyBroadcast,
+            0x0004 => MessageType::Chunked,
             _ => MessageType::Unknown(v),
         }
     }
@@ -136,6 +141,17 @@ mod tests {
         data.extend_from_slice(&(MAX_MESSAGE_SIZE + 1).to_be_bytes());
         let mut cursor = Cursor::new(data);
         assert!(read_message(&mut cursor).is_err());
+    }
+
+    #[test]
+    fn chunked_type_round_trips() {
+        let mut buf = Vec::new();
+        write_message(&mut buf, MessageType::Chunked, b"chunk").unwrap();
+
+        let mut cursor = Cursor::new(buf);
+        let (msg_type, result) = read_message(&mut cursor).unwrap().unwrap();
+        assert_eq!(msg_type, MessageType::Chunked);
+        assert_eq!(result, b"chunk");
     }
 
     #[test]

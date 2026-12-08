@@ -14,6 +14,10 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::error::{ChatError, Result};
 
 const NONCE_LEN: usize = 12;
+const TAG_LEN: usize = 16;
+const MAX_USERNAME_LEN: usize = 255;
+/// The most bytes `encrypt` adds to a message: nonce, GCM tag, and the length-prefixed username.
+pub const MAX_ENCRYPTION_OVERHEAD: usize = NONCE_LEN + TAG_LEN + 1 + MAX_USERNAME_LEN;
 const KEY_LEN: usize = 32;
 const SALT_LEN: usize = 16;
 const PBKDF2_ITERATIONS: u32 = 600_000;
@@ -188,10 +192,10 @@ pub fn derive_ecdh_key(own_key_path: &Path, peer_pubkey_path: &Path) -> Result<[
 /// Returns: nonce (12 bytes) || ciphertext || GCM tag (16 bytes).
 pub fn encrypt(key: &[u8; KEY_LEN], username: &str, message: &[u8]) -> Result<Vec<u8>> {
     let username_bytes = username.as_bytes();
-    if username_bytes.len() > 255 {
-        return Err(ChatError::Crypto(
-            "Username too long (max 255 bytes)".into(),
-        ));
+    if username_bytes.len() > MAX_USERNAME_LEN {
+        return Err(ChatError::Crypto(format!(
+            "Username too long (max {MAX_USERNAME_LEN} bytes)"
+        )));
     }
 
     // Build plaintext: username_len || username || message

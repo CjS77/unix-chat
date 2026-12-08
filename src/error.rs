@@ -16,6 +16,7 @@ pub enum ChatError {
     InvalidPassword,
     SshKeyMissing(String),
     Config(String),
+    Protocol(String),
 }
 
 impl fmt::Display for ChatError {
@@ -46,6 +47,7 @@ impl fmt::Display for ChatError {
                 )
             }
             ChatError::Config(msg) => write!(f, "Invalid configuration: {msg}"),
+            ChatError::Protocol(msg) => write!(f, "Protocol error: {msg}"),
         }
     }
 }

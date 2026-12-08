@@ -1,4 +1,5 @@
 pub mod chat_loop;
+pub mod chunking;
 pub mod client;
 pub mod completer;
 pub mod config;
@@ -13,3 +14,4 @@ pub mod server;
 pub mod signal;
 pub mod slash_commands;
 pub mod topic;
+pub mod transfer;

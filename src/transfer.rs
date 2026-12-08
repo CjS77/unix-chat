@@ -1,0 +1,655 @@
+//! Receiving side of chunked messages, plus the file-saving helpers shared with single-frame file transfers.
+//!
+//! A chunked `File` message is spooled to a hidden `.part` file in the shared directory as its chunks arrive, then renamed
+//! into place once complete; memory use stays at one chunk. Other message types are rebuilt in memory under a smaller cap.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use crate::chunking::{ChunkedMessage, MAX_TRANSFER_SIZE};
+use crate::error::{ChatError, IoResultExt, Result};
+use crate::protocol::MessageType;
+
+/// Largest non-file message that will be reassembled in memory.
+pub const MAX_IN_MEMORY: u64 = 16 * 1024 * 1024;
+
+/// Most transfers in progress at once; the oldest is dropped to make room for a new one.
+const MAX_PENDING: usize = 8;
+
+/// What a received chunk led to.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Event {
+    /// The chunk was stored (or belonged to a transfer this receiver is not following); nothing to report.
+    Pending,
+    /// The first chunk of a file arrived.
+    FileStarted { name: String, total: u64 },
+    /// A file arrived in full and was saved at `path`.
+    FileReceived { name: String, path: PathBuf },
+    /// A non-file message arrived in full.
+    MessageReceived {
+        msg_type: MessageType,
+        payload: Vec<u8>,
+    },
+}
+
+/// Parse the `[u16 BE name_len][name]` header of a file payload.
+/// Returns the sanitised basename and the header length, i.e. the offset at which the file content starts.
+pub fn parse_file_header(payload: &[u8]) -> Result<(String, usize)> {
+    let malformed = |why: &str| ChatError::Protocol(format!("malformed file message: {why}"));
+    let len_bytes = payload.get(..2).ok_or_else(|| malformed("too short"))?;
+    let header_len = 2 + u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
+    let name_bytes = payload
+        .get(2..header_len)
+        .ok_or_else(|| malformed("filename truncated"))?;
+    let name =
+        std::str::from_utf8(name_bytes).map_err(|_| malformed("invalid filename encoding"))?;
+    // Only the basename is used, which rules out path traversal.
+    match Path::new(name).file_name().and_then(|n| n.to_str()) {
+        Some(n) if !n.is_empty() && n != ".." && n != "." => Ok((n.to_string(), header_len)),
+        _ => Err(malformed("invalid filename")),
+    }
+}
+
+/// Save `content` as a new file named after `name` in `dir`, never overwriting an existing file.
+pub fn save_file(dir: &Path, name: &str, content: &[u8]) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir).io_path_context(dir, "creating directory")?;
+    let (mut file, dest) = create_unique_file(dir, name)?;
+    file.write_all(content).io_path_context(&dest, "writing")?;
+    Ok(dest)
+}
+
+/// Create a new file that does not overwrite any existing file.
+/// Tries `name`, then `stem-1.ext`, `stem-2.ext`, etc.
+/// Uses `create_new` (O_EXCL) so the creation is race-free.
+pub fn create_unique_file(dir: &Path, name: &str) -> Result<(File, PathBuf)> {
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    let ext = Path::new(name).extension().and_then(|s| s.to_str());
+    std::iter::once(name.to_string())
+        .chain((1..1000u32).map(|n| match ext {
+            Some(e) => format!("{stem}-{n}.{e}"),
+            None => format!("{stem}-{n}"),
+        }))
+        .map(|candidate| dir.join(candidate))
+        .find_map(|path| File::create_new(&path).ok().map(|f| (f, path)))
+        .ok_or_else(|| {
+            ChatError::Protocol(format!(
+                "cannot create a file for '{name}' in '{}'",
+                dir.display()
+            ))
+        })
+}
+
+/// Rebuilds chunked messages from the chunks of every sender in a topic.
+pub struct Reassembler {
+    /// Where files are spooled and saved. `None` when there is nowhere to save files.
+    spool_dir: Option<PathBuf>,
+    pending: HashMap<(String, u64), Transfer>,
+    /// Counter giving each transfer its age, so the oldest can be dropped.
+    started: u64,
+}
+
+impl Reassembler {
+    pub fn new(spool_dir: Option<PathBuf>) -> Self {
+        Self {
+            spool_dir,
+            pending: HashMap::new(),
+            started: 0,
+        }
+    }
+
+    /// Take one decrypted chunk from `sender`.
+    ///
+    /// A chunk for a transfer this receiver does not know about (because it joined after the first chunk, or the transfer
+    /// already failed) is ignored. Any error abandons the transfer and deletes its partial file.
+    pub fn accept(&mut self, sender: &str, chunk: &ChunkedMessage) -> Result<Event> {
+        let key = (sender.to_string(), chunk.transfer_id);
+        let result = match chunk.chunk {
+            0 => self.start(&key, chunk),
+            _ if self.pending.contains_key(&key) => self.resume(&key, chunk),
+            _ => Ok(Event::Pending),
+        };
+        if result.is_err() {
+            self.pending.remove(&key);
+        }
+        result
+    }
+
+    /// Drop any transfer `sender` has in progress. A sender sends one message at a time, so once it sends anything else
+    /// its unfinished transfer is dead.
+    pub fn forget_sender(&mut self, sender: &str) {
+        self.pending.retain(|(s, _), _| s != sender);
+    }
+
+    fn start(&mut self, key: &(String, u64), chunk: &ChunkedMessage) -> Result<Event> {
+        if chunk.msg_type == MessageType::Chunked {
+            return Err(ChatError::Protocol("nested chunked message".into()));
+        }
+        self.forget_sender(&key.0);
+        self.evict_oldest_if_full();
+        let sink = Sink::open(self.spool_dir.as_deref(), chunk)?;
+        let started = match &sink {
+            Sink::Spool(spool) => Event::FileStarted {
+                name: spool.name.clone(),
+                total: chunk.total_size,
+            },
+            Sink::Memory(_) => Event::Pending,
+        };
+        self.started += 1;
+        let transfer = Transfer {
+            sink,
+            msg_type: chunk.msg_type,
+            total: chunk.total_size,
+            received: 0,
+            next_chunk: 0,
+            age: self.started,
+        };
+        self.pending.insert(key.clone(), transfer);
+        match self.resume(key, chunk)? {
+            Event::Pending => Ok(started),
+            done => Ok(done),
+        }
+    }
+
+    fn resume(&mut self, key: &(String, u64), chunk: &ChunkedMessage) -> Result<Event> {
+        let transfer = self
+            .pending
+            .get_mut(key)
+            .expect("caller checked the transfer is pending");
+        transfer.append(chunk)?;
+        if transfer.received < transfer.total {
+            return Ok(Event::Pending);
+        }
+        let transfer = self.pending.remove(key).expect("transfer is pending");
+        transfer.finish()
+    }
+
+    fn evict_oldest_if_full(&mut self) {
+        if self.pending.len() < MAX_PENDING {
+            return;
+        }
+        let oldest = self
+            .pending
+            .iter()
+            .min_by_key(|(_, t)| t.age)
+            .map(|(k, _)| k.clone());
+        if let Some(key) = oldest {
+            self.pending.remove(&key);
+        }
+    }
+}
+
+struct Transfer {
+    sink: Sink,
+    msg_type: MessageType,
+    total: u64,
+    /// Payload bytes received so far, including a file's name header.
+    received: u64,
+    next_chunk: u32,
+    age: u64,
+}
+
+impl Transfer {
+    fn append(&mut self, chunk: &ChunkedMessage) -> Result<()> {
+        let bad = |why: String| Err(ChatError::Protocol(why));
+        if chunk.chunk != self.next_chunk {
+            return bad(format!(
+                "expected chunk {}, got {}",
+                self.next_chunk, chunk.chunk
+            ));
+        }
+        if chunk.total_size != self.total || chunk.msg_type != self.msg_type {
+            return bad("chunk does not match the transfer it belongs to".into());
+        }
+        if chunk.data.is_empty() {
+            return bad("empty chunk".into());
+        }
+        let received = self.received + chunk.data.len() as u64;
+        if received > self.total {
+            return bad(format!(
+                "received {received} bytes, more than the announced {}",
+                self.total
+            ));
+        }
+        self.sink.write(chunk)?;
+        self.received = received;
+        self.next_chunk += 1;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Event> {
+        match self.sink {
+            Sink::Spool(spool) => spool.finish(),
+            Sink::Memory(payload) => Ok(Event::MessageReceived {
+                msg_type: self.msg_type,
+                payload,
+            }),
+        }
+    }
+}
+
+enum Sink {
+    Spool(Spool),
+    Memory(Vec<u8>),
+}
+
+impl Sink {
+    fn open(spool_dir: Option<&Path>, chunk: &ChunkedMessage) -> Result<Self> {
+        let (kind, limit) = match chunk.msg_type {
+            MessageType::File => ("file", MAX_TRANSFER_SIZE),
+            _ => ("message", MAX_IN_MEMORY),
+        };
+        if chunk.total_size > limit {
+            return Err(ChatError::Protocol(format!(
+                "{kind} too large: {} bytes (max {limit})",
+                chunk.total_size
+            )));
+        }
+        match chunk.msg_type {
+            MessageType::File => {
+                let dir = spool_dir
+                    .ok_or_else(|| ChatError::Protocol("HOME not set, cannot save file".into()))?;
+                Spool::create(dir, chunk).map(Sink::Spool)
+            }
+            _ => Ok(Sink::Memory(Vec::new())),
+        }
+    }
+
+    fn write(&mut self, chunk: &ChunkedMessage) -> Result<()> {
+        match self {
+            Sink::Spool(spool) => spool.write(chunk),
+            Sink::Memory(buf) => {
+                buf.extend_from_slice(chunk.data);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// A file being received, written to a hidden `.part` file next to where it will end up.
+struct Spool {
+    file: File,
+    dir: PathBuf,
+    /// `None` once the file has been moved into place; otherwise deleted on drop.
+    tmp_path: Option<PathBuf>,
+    name: String,
+    /// Length of the name header at the start of chunk 0, which is not part of the file content.
+    header_len: usize,
+}
+
+impl Spool {
+    fn create(dir: &Path, chunk: &ChunkedMessage) -> Result<Self> {
+        let (name, header_len) = parse_file_header(chunk.data)?;
+        std::fs::create_dir_all(dir).io_path_context(dir, "creating directory")?;
+        let tmp_path = dir.join(format!(".{:016x}.part", chunk.transfer_id));
+        let file = File::create_new(&tmp_path).io_path_context(&tmp_path, "creating")?;
+        Ok(Self {
+            file,
+            dir: dir.to_path_buf(),
+            tmp_path: Some(tmp_path),
+            name,
+            header_len,
+        })
+    }
+
+    fn write(&mut self, chunk: &ChunkedMessage) -> Result<()> {
+        let content = match chunk.chunk {
+            0 => &chunk.data[self.header_len..],
+            _ => chunk.data,
+        };
+        let tmp_path = self.tmp_path.as_deref().expect("spool is not finished");
+        self.file
+            .write_all(content)
+            .io_path_context(tmp_path, "writing")
+    }
+
+    /// Move the finished file to a free name in the spool directory. The rename stays within one directory, so it is
+    /// atomic and copies no data.
+    fn finish(mut self) -> Result<Event> {
+        let tmp_path = self.tmp_path.take().expect("spool is not finished");
+        let result = Self::move_into_place(&self.dir, &self.name, &tmp_path);
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        let name = std::mem::take(&mut self.name);
+        result.map(|path| Event::FileReceived { name, path })
+    }
+
+    fn move_into_place(dir: &Path, name: &str, tmp_path: &Path) -> Result<PathBuf> {
+        // Reserve a unique name with O_EXCL, then rename over the empty placeholder.
+        let (_, dest) = create_unique_file(dir, name)?;
+        std::fs::rename(tmp_path, &dest)
+            .io_path_context(&dest, "renaming into")
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&dest);
+            })?;
+        Ok(dest)
+    }
+}
+
+impl Drop for Spool {
+    fn drop(&mut self) {
+        if let Some(path) = &self.tmp_path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file_payload(name: &str, content: &[u8]) -> Vec<u8> {
+        let mut payload = (name.len() as u16).to_be_bytes().to_vec();
+        payload.extend_from_slice(name.as_bytes());
+        payload.extend_from_slice(content);
+        payload
+    }
+
+    /// Split `payload` into chunks of `size` bytes.
+    fn chunks(
+        id: u64,
+        msg_type: MessageType,
+        payload: &[u8],
+        size: usize,
+    ) -> Vec<ChunkedMessage<'_>> {
+        payload
+            .chunks(size)
+            .enumerate()
+            .map(|(i, data)| ChunkedMessage {
+                transfer_id: id,
+                msg_type,
+                total_size: payload.len() as u64,
+                chunk: i as u32,
+                data,
+            })
+            .collect()
+    }
+
+    fn part_files(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "part"))
+            .collect()
+    }
+
+    fn setup() -> (tempfile::TempDir, Reassembler) {
+        let dir = tempfile::tempdir().unwrap();
+        let reassembler = Reassembler::new(Some(dir.path().to_path_buf()));
+        (dir, reassembler)
+    }
+
+    fn feed(r: &mut Reassembler, sender: &str, chunks: &[ChunkedMessage]) -> Vec<Event> {
+        chunks
+            .iter()
+            .map(|c| r.accept(sender, c).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn file_reassembles_byte_for_byte() {
+        let (dir, mut r) = setup();
+        let content: Vec<u8> = (0..10_000u32).map(|i| (i * 7) as u8).collect();
+        let payload = file_payload("data.bin", &content);
+        let events = feed(
+            &mut r,
+            "alice",
+            &chunks(1, MessageType::File, &payload, 999),
+        );
+
+        assert_eq!(
+            events[0],
+            Event::FileStarted {
+                name: "data.bin".into(),
+                total: payload.len() as u64
+            }
+        );
+        assert!(
+            events[1..events.len() - 1]
+                .iter()
+                .all(|e| *e == Event::Pending)
+        );
+        let expected = dir.path().join("data.bin");
+        assert_eq!(
+            events.last().unwrap(),
+            &Event::FileReceived {
+                name: "data.bin".into(),
+                path: expected.clone()
+            }
+        );
+        assert_eq!(std::fs::read(expected).unwrap(), content);
+        assert!(part_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn interleaved_transfers_both_complete() {
+        let (dir, mut r) = setup();
+        let a = file_payload("a.txt", &[b'a'; 5000]);
+        let b = file_payload("b.txt", &[b'b'; 7000]);
+        let (a_chunks, b_chunks) = (
+            chunks(1, MessageType::File, &a, 1000),
+            chunks(2, MessageType::File, &b, 1000),
+        );
+        let interleaved = (0..b_chunks.len()).flat_map(|i| {
+            a_chunks
+                .get(i)
+                .map(|c| ("alice", c))
+                .into_iter()
+                .chain(std::iter::once(("bob", &b_chunks[i])))
+        });
+        let received = interleaved
+            .map(|(sender, c)| r.accept(sender, c).unwrap())
+            .filter(|e| matches!(e, Event::FileReceived { .. }))
+            .count();
+
+        assert_eq!(received, 2);
+        assert_eq!(
+            std::fs::read(dir.path().join("a.txt")).unwrap(),
+            vec![b'a'; 5000]
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("b.txt")).unwrap(),
+            vec![b'b'; 7000]
+        );
+    }
+
+    #[test]
+    fn existing_file_is_not_overwritten() {
+        let (dir, mut r) = setup();
+        std::fs::write(dir.path().join("x.txt"), b"old").unwrap();
+        let payload = file_payload("x.txt", b"new content");
+        let events = feed(&mut r, "alice", &chunks(1, MessageType::File, &payload, 8));
+        assert_eq!(
+            events.last().unwrap(),
+            &Event::FileReceived {
+                name: "x.txt".into(),
+                path: dir.path().join("x-1.txt")
+            }
+        );
+        assert_eq!(std::fs::read(dir.path().join("x.txt")).unwrap(), b"old");
+    }
+
+    fn assert_rejected_and_cleaned(bad: ChunkedMessage) {
+        let (dir, mut r) = setup();
+        let payload = file_payload("f.bin", &[0u8; 3000]);
+        let good = chunks(9, MessageType::File, &payload, 1000);
+        r.accept("alice", &good[0]).unwrap();
+        assert_eq!(part_files(dir.path()).len(), 1);
+
+        assert!(r.accept("alice", &bad).is_err());
+        assert!(part_files(dir.path()).is_empty());
+        // The transfer is gone, so its remaining chunks are ignored.
+        assert_eq!(r.accept("alice", &good[1]).unwrap(), Event::Pending);
+    }
+
+    #[test]
+    fn out_of_order_chunk_is_rejected() {
+        let data = [0u8; 1000];
+        assert_rejected_and_cleaned(ChunkedMessage {
+            transfer_id: 9,
+            msg_type: MessageType::File,
+            total_size: 3007,
+            chunk: 2,
+            data: &data,
+        });
+    }
+
+    #[test]
+    fn total_size_mismatch_is_rejected() {
+        let data = [0u8; 1000];
+        assert_rejected_and_cleaned(ChunkedMessage {
+            transfer_id: 9,
+            msg_type: MessageType::File,
+            total_size: 9999,
+            chunk: 1,
+            data: &data,
+        });
+    }
+
+    #[test]
+    fn data_past_total_size_is_rejected() {
+        let data = [0u8; 2500];
+        assert_rejected_and_cleaned(ChunkedMessage {
+            transfer_id: 9,
+            msg_type: MessageType::File,
+            total_size: 3007,
+            chunk: 1,
+            data: &data,
+        });
+    }
+
+    #[test]
+    fn oversized_transfer_is_rejected() {
+        let (dir, mut r) = setup();
+        let payload = file_payload("huge.bin", b"x");
+        let chunk = ChunkedMessage {
+            transfer_id: 1,
+            msg_type: MessageType::File,
+            total_size: MAX_TRANSFER_SIZE + 1,
+            chunk: 0,
+            data: &payload,
+        };
+        assert!(r.accept("alice", &chunk).is_err());
+        assert!(part_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn new_transfer_from_same_sender_replaces_old() {
+        let (dir, mut r) = setup();
+        let first = file_payload("first.bin", &[1u8; 3000]);
+        let second = file_payload("second.bin", &[2u8; 500]);
+        r.accept("alice", &chunks(1, MessageType::File, &first, 1000)[0])
+            .unwrap();
+        feed(
+            &mut r,
+            "alice",
+            &chunks(2, MessageType::File, &second, 1000),
+        );
+
+        assert!(part_files(dir.path()).is_empty());
+        assert!(dir.path().join("second.bin").exists());
+        assert!(!dir.path().join("first.bin").exists());
+    }
+
+    #[test]
+    fn forget_sender_deletes_partial_file() {
+        let (dir, mut r) = setup();
+        let payload = file_payload("f.bin", &[0u8; 3000]);
+        r.accept("alice", &chunks(1, MessageType::File, &payload, 1000)[0])
+            .unwrap();
+        r.forget_sender("alice");
+        assert!(part_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn dropping_reassembler_deletes_partial_files() {
+        let (dir, mut r) = setup();
+        let payload = file_payload("f.bin", &[0u8; 3000]);
+        r.accept("alice", &chunks(1, MessageType::File, &payload, 1000)[0])
+            .unwrap();
+        drop(r);
+        assert!(part_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn oldest_transfer_is_evicted_when_full() {
+        let (dir, mut r) = setup();
+        let payload = file_payload("f.bin", &[0u8; 3000]);
+        (0..=MAX_PENDING as u64).for_each(|id| {
+            let first = chunks(id, MessageType::File, &payload, 1000).remove(0);
+            r.accept(&format!("user{id}"), &first).unwrap();
+        });
+        assert_eq!(part_files(dir.path()).len(), MAX_PENDING);
+        assert!(!dir.path().join(format!(".{:016x}.part", 0)).exists());
+    }
+
+    #[test]
+    fn non_file_message_reassembles_in_memory() {
+        let (dir, mut r) = setup();
+        let text = vec![b't'; 2500];
+        let events = feed(&mut r, "alice", &chunks(1, MessageType::Text, &text, 1000));
+        assert_eq!(events[..2], [Event::Pending, Event::Pending]);
+        assert_eq!(
+            events[2],
+            Event::MessageReceived {
+                msg_type: MessageType::Text,
+                payload: text
+            }
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn non_file_message_over_memory_cap_is_rejected() {
+        let (_dir, mut r) = setup();
+        let chunk = ChunkedMessage {
+            transfer_id: 1,
+            msg_type: MessageType::Text,
+            total_size: MAX_IN_MEMORY + 1,
+            chunk: 0,
+            data: b"t",
+        };
+        assert!(r.accept("alice", &chunk).is_err());
+    }
+
+    #[test]
+    fn chunk_for_unknown_transfer_is_ignored() {
+        let (_dir, mut r) = setup();
+        let chunk = ChunkedMessage {
+            transfer_id: 1,
+            msg_type: MessageType::File,
+            total_size: 10,
+            chunk: 3,
+            data: b"x",
+        };
+        assert_eq!(r.accept("alice", &chunk).unwrap(), Event::Pending);
+    }
+
+    #[test]
+    fn file_without_spool_dir_is_rejected() {
+        let mut r = Reassembler::new(None);
+        let payload = file_payload("f.bin", &[0u8; 30]);
+        assert!(
+            r.accept("alice", &chunks(1, MessageType::File, &payload, 10)[0])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_file_header_rejects_traversal_and_truncation() {
+        assert_eq!(
+            parse_file_header(&file_payload("../../etc/passwd", b""))
+                .unwrap()
+                .0,
+            "passwd"
+        );
+        assert!(parse_file_header(&file_payload("..", b"")).is_err());
+        assert!(parse_file_header(&[0u8]).is_err());
+        assert!(parse_file_header(&[0u8, 10, b'a']).is_err());
+    }
+}
