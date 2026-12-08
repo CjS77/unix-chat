@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.13.0 (2026-12-08)
+
+- feat: chunking of large messages > 1MB
+- fixes: various security and styles issues
+
 ## v0.12.0 (2026-04-08)
 
 - feat: replace key exchange with ECDH-based peer-to-peer encryption
