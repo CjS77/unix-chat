@@ -25,8 +25,29 @@ pub const MAX_SINGLE_PAYLOAD: usize = MAX_MESSAGE_SIZE as usize - crypto::MAX_EN
 /// Largest amount of message data carried by one chunk.
 pub const MAX_CHUNK_DATA: usize = MAX_SINGLE_PAYLOAD - CHUNK_HEADER_LEN;
 
-/// Largest message, in plaintext bytes, that may be sent in chunks. File transfers are spooled to disk, so this caps disk use.
+/// Largest `File` message, in plaintext bytes, that may be sent in chunks. Files are spooled to disk, so this caps disk use.
 pub const MAX_TRANSFER_SIZE: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Largest `Text` or `PubkeyBroadcast` message, in plaintext bytes, that may be sent in chunks. The receiver reassembles
+/// these in memory.
+pub const MAX_IN_MEMORY: u64 = 16 * 1024 * 1024;
+
+/// Largest chunked message of type `msg_type`, or `None` if that type cannot be chunked.
+///
+/// `Chunked` cannot nest, and an `Unknown` type has no handler, so buffering it would be wasted work.
+pub fn max_size(msg_type: MessageType) -> Option<u64> {
+    match msg_type {
+        MessageType::File => Some(MAX_TRANSFER_SIZE),
+        MessageType::Text | MessageType::PubkeyBroadcast => Some(MAX_IN_MEMORY),
+        MessageType::Chunked | MessageType::Unknown(_) => None,
+    }
+}
+
+/// Like [`max_size`], but a type that cannot be chunked is a protocol error. Shared by the sender and the receiver.
+pub fn chunk_limit(msg_type: MessageType) -> Result<u64> {
+    max_size(msg_type)
+        .ok_or_else(|| ChatError::Protocol(format!("message type {msg_type:?} cannot be chunked")))
+}
 
 /// One piece of a message that was too large for a single frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,9 +158,10 @@ impl<'a, W: Write> Outbox<'a, W> {
         mut reader: impl Read,
         total_size: u64,
     ) -> Result<SendOutcome> {
-        if total_size > MAX_TRANSFER_SIZE {
+        let limit = chunk_limit(msg_type)?;
+        if total_size > limit {
             return Err(ChatError::Protocol(format!(
-                "message too large: {total_size} bytes (max {MAX_TRANSFER_SIZE})"
+                "message too large: {total_size} bytes (max {limit})"
             )));
         }
         let cancel = self.cancel;
@@ -449,5 +471,31 @@ mod tests {
             2,
         );
         assert_eq!(small.unwrap(), SendOutcome::SourceGrew);
+    }
+
+    fn send_err(msg_type: MessageType, size: u64) -> (String, Vec<u8>) {
+        let mut wire = Vec::new();
+        let err = Outbox::new(&mut wire, &KEY, "alice", &AtomicBool::new(false))
+            .send(msg_type, std::io::empty(), size)
+            .unwrap_err();
+        (err.to_string(), wire)
+    }
+
+    #[test]
+    fn oversized_text_is_rejected_before_sending() {
+        let (err, wire) = send_err(MessageType::Text, 17 * 1024 * 1024);
+        assert!(err.contains("too large"), "{err}");
+        assert!(wire.is_empty());
+    }
+
+    #[test]
+    fn unchunkable_types_are_rejected_before_sending() {
+        [MessageType::Chunked, MessageType::Unknown(0x99)]
+            .into_iter()
+            .for_each(|t| {
+                let (err, wire) = send_err(t, MAX_SINGLE_PAYLOAD as u64 + 1);
+                assert!(err.contains("cannot be chunked"), "{err}");
+                assert!(wire.is_empty());
+            });
     }
 }

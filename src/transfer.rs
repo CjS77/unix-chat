@@ -1,7 +1,7 @@
 //! Receiving side of chunked messages, plus the file-saving helpers shared with single-frame file transfers.
 //!
 //! A chunked `File` message is spooled to a hidden `.part` file in the shared directory as its chunks arrive, then renamed
-//! into place once complete; memory use stays at one chunk. Other message types are rebuilt in memory under a smaller cap.
+//! into place once complete; memory use stays at one chunk. Text and public-key messages are rebuilt in memory under a smaller cap; other inner types (`Chunked`, unknown) are refused.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -9,12 +9,9 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::chunking::{ChunkedMessage, MAX_TRANSFER_SIZE};
+use crate::chunking::{self, ChunkedMessage};
 use crate::error::{ChatError, IoResultExt, Result};
 use crate::protocol::MessageType;
-
-/// Largest non-file message that will be reassembled in memory.
-pub const MAX_IN_MEMORY: u64 = 16 * 1024 * 1024;
 
 /// Most transfers in progress at once; the oldest is dropped to make room for a new one.
 const MAX_PENDING: usize = 8;
@@ -183,9 +180,6 @@ impl Reassembler {
     }
 
     fn start(&mut self, key: &(String, u64), chunk: &ChunkedMessage) -> Result<Event> {
-        if chunk.msg_type == MessageType::Chunked {
-            return Err(ChatError::Protocol("nested chunked message".into()));
-        }
         self.forget_sender(&key.0);
         self.evict_oldest_if_full();
         let sink = Sink::open(self.shared_dir(), chunk)?;
@@ -332,14 +326,11 @@ enum Sink {
 
 impl Sink {
     fn open(spool_dir: Result<&Path>, chunk: &ChunkedMessage) -> Result<Self> {
-        let (kind, limit) = match chunk.msg_type {
-            MessageType::File => ("file", MAX_TRANSFER_SIZE),
-            _ => ("message", MAX_IN_MEMORY),
-        };
+        let limit = chunking::chunk_limit(chunk.msg_type)?;
         if chunk.total_size > limit {
             return Err(ChatError::Protocol(format!(
-                "{kind} too large: {} bytes (max {limit})",
-                chunk.total_size
+                "{:?} too large: {} bytes (max {limit})",
+                chunk.msg_type, chunk.total_size
             )));
         }
         match chunk.msg_type {
@@ -648,7 +639,7 @@ mod tests {
         let chunk = ChunkedMessage {
             transfer_id: 1,
             msg_type: MessageType::File,
-            total_size: MAX_TRANSFER_SIZE + 1,
+            total_size: chunking::MAX_TRANSFER_SIZE + 1,
             chunk: 0,
             data: &payload,
         };
@@ -728,11 +719,28 @@ mod tests {
         let chunk = ChunkedMessage {
             transfer_id: 1,
             msg_type: MessageType::Text,
-            total_size: MAX_IN_MEMORY + 1,
+            total_size: chunking::MAX_IN_MEMORY + 1,
             chunk: 0,
             data: b"t",
         };
         assert!(r.accept("alice", &chunk).is_err());
+    }
+
+    #[test]
+    fn unchunkable_inner_types_are_rejected() {
+        [MessageType::Unknown(0x99), MessageType::Chunked]
+            .into_iter()
+            .for_each(|msg_type| {
+                let (_dir, mut r) = setup();
+                let chunk = ChunkedMessage {
+                    transfer_id: 1,
+                    msg_type,
+                    total_size: 10,
+                    chunk: 0,
+                    data: b"t",
+                };
+                assert!(r.accept("alice", &chunk).is_err());
+            });
     }
 
     #[test]
