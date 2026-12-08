@@ -41,6 +41,14 @@ pub enum Event {
     },
 }
 
+/// Build the `[u16 BE name_len][name]` header of a file payload; the inverse of `parse_file_header`.
+/// Fails if the name does not fit the u16 length prefix.
+pub fn encode_file_header(name: &str) -> Result<Vec<u8>> {
+    let len =
+        u16::try_from(name.len()).map_err(|_| ChatError::Protocol("filename too long".into()))?;
+    Ok([&len.to_be_bytes()[..], name.as_bytes()].concat())
+}
+
 /// Parse the `[u16 BE name_len][name]` header of a file payload.
 /// Returns the sanitised basename and the header length, i.e. the offset at which the file content starts.
 pub fn parse_file_header(payload: &[u8]) -> Result<(String, usize)> {
@@ -416,8 +424,7 @@ mod tests {
     use super::*;
 
     fn file_payload(name: &str, content: &[u8]) -> Vec<u8> {
-        let mut payload = (name.len() as u16).to_be_bytes().to_vec();
-        payload.extend_from_slice(name.as_bytes());
+        let mut payload = encode_file_header(name).unwrap();
         payload.extend_from_slice(content);
         payload
     }
@@ -779,6 +786,16 @@ mod tests {
     #[test]
     fn single_frame_file_without_shared_dir_is_rejected() {
         assert!(Reassembler::new(None).save_file("f.bin", b"x").is_err());
+    }
+
+    #[test]
+    fn file_header_round_trips() {
+        let header = encode_file_header("notes.txt").unwrap();
+        assert_eq!(
+            parse_file_header(&header).unwrap(),
+            ("notes.txt".to_string(), header.len())
+        );
+        assert!(encode_file_header(&"a".repeat(70_000)).is_err());
     }
 
     #[test]

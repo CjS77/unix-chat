@@ -203,18 +203,11 @@ fn send_file(
         }
     };
 
-    let basename_bytes = basename.as_bytes();
-    let Ok(name_len) = u16::try_from(basename_bytes.len()) else {
+    // File payload: [u16 BE filename_len][filename][content], streamed from disk so large files are never held in memory.
+    let Ok(header) = transfer::encode_file_header(basename) else {
         eprintln!("{COLOR_SYSTEM}Filename too long{COLOR_RESET}");
         return;
     };
-
-    // File payload: [u16 BE filename_len][filename][content], streamed from disk so large files are never held in memory.
-    let header: Vec<u8> = name_len
-        .to_be_bytes()
-        .into_iter()
-        .chain(basename_bytes.iter().copied())
-        .collect();
     let total_size = header.len() as u64 + file_len;
     if total_size > chunking::MAX_SINGLE_PAYLOAD as u64 {
         println!(
