@@ -359,42 +359,32 @@ impl<P: rustyline::ExternalPrinter> Inbox<'_, P> {
         });
         match saved {
             Ok((name, path)) => self.announce_file(sender, &name, &path),
-            Err(e) => self.notice(format!(
-                "Cannot save file from {}: {e}",
-                sanitize_for_terminal(sender)
-            )),
+            Err(e) => self.notice(format!("Cannot save file from {sender}: {e}")),
         }
     }
 
     fn handle_chunk(&mut self, sender: &str, payload: &[u8]) {
-        let safe_sender = sanitize_for_terminal(sender);
         let event = ChunkedMessage::decode(payload)
             .and_then(|chunk| self.reassembler.accept(sender, &chunk));
         match event {
             Ok(Event::Pending) => {}
             Ok(Event::FileStarted { name, total }) => {
-                let safe_name = sanitize_for_terminal(&name);
                 self.notice(format!(
-                    "[{safe_sender} is sharing {safe_name} ({})...]",
+                    "[{sender} is sharing {name} ({})...]",
                     format_size(total)
                 ));
             }
-            Ok(Event::Cancelled) => {
-                self.notice(format!("Transfer from {safe_sender} was cancelled"))
-            }
+            Ok(Event::Cancelled) => self.notice(format!("Transfer from {sender} was cancelled")),
             Ok(Event::FileReceived { name, path }) => self.announce_file(sender, &name, &path),
             Ok(Event::MessageReceived { msg_type, payload }) => {
                 self.handle_message(msg_type, sender, payload)
             }
-            Err(e) => self.notice(format!("Transfer from {safe_sender} failed: {e}")),
+            Err(e) => self.notice(format!("Transfer from {sender} failed: {e}")),
         }
     }
 
     fn announce_file(&mut self, sender: &str, name: &str, path: &Path) {
-        let safe_sender = sanitize_for_terminal(sender);
-        let safe_name = sanitize_for_terminal(name);
-        let safe_path = sanitize_for_terminal(&path.display().to_string());
-        self.notice(format!("[{safe_sender} shared {safe_name} -> {safe_path}]"));
+        self.notice(format!("[{sender} shared {name} -> {}]", path.display()));
     }
 }
 
