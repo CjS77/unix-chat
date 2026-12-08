@@ -54,23 +54,16 @@ impl<'a> ChunkedMessage<'a> {
     }
 
     pub fn decode(bytes: &'a [u8]) -> Result<Self> {
-        if bytes.len() < CHUNK_HEADER_LEN {
-            return Err(ChatError::Protocol(format!(
-                "chunk too short: {} bytes",
-                bytes.len()
-            )));
-        }
-        let (header, data) = bytes.split_at(CHUNK_HEADER_LEN);
-        let (id, rest) = header.split_at(8);
-        let (msg_type, rest) = rest.split_at(2);
-        let (total_size, chunk) = rest.split_at(8);
+        let short = || ChatError::Protocol(format!("chunk too short: {} bytes", bytes.len()));
+        let (id, rest) = bytes.split_first_chunk::<8>().ok_or_else(short)?;
+        let (msg_type, rest) = rest.split_first_chunk::<2>().ok_or_else(short)?;
+        let (total_size, rest) = rest.split_first_chunk::<8>().ok_or_else(short)?;
+        let (chunk, data) = rest.split_first_chunk::<4>().ok_or_else(short)?;
         Ok(Self {
-            transfer_id: u64::from_be_bytes(id.try_into().expect("8-byte slice")),
-            msg_type: MessageType::from(u16::from_be_bytes(
-                msg_type.try_into().expect("2-byte slice"),
-            )),
-            total_size: u64::from_be_bytes(total_size.try_into().expect("8-byte slice")),
-            chunk: u32::from_be_bytes(chunk.try_into().expect("4-byte slice")),
+            transfer_id: u64::from_be_bytes(*id),
+            msg_type: MessageType::from(u16::from_be_bytes(*msg_type)),
+            total_size: u64::from_be_bytes(*total_size),
+            chunk: u32::from_be_bytes(*chunk),
             data,
         })
     }
