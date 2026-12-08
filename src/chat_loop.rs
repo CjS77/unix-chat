@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use crate::chunking::{self, ChunkedMessage, SendOutcome};
+use crate::chunking::{self, ChunkedMessage, Outbox, SendOutcome};
 use crate::completer::ChatCompleter;
 use crate::config;
 use crate::crypto;
@@ -95,6 +95,7 @@ fn stdin_writer(
     rl: &mut Editor<ChatCompleter, DefaultHistory>,
 ) {
     let prompt = format!("{username}> ");
+    let mut outbox = Outbox::new(&mut stream, key, username, shutdown);
 
     loop {
         if signal::shutdown_requested(shutdown) {
@@ -109,14 +110,14 @@ fn stdin_writer(
                 rl.add_history_entry(&line).ok();
 
                 match slash_commands::try_execute(&line, username) {
-                    Action::Continue => print_message(&mut stream, key, username, &line, shutdown),
+                    Action::Continue => print_message(&mut outbox, &line),
                     Action::Handled => continue,
                     Action::Quit => break,
                     Action::ShareFile(filename) => {
-                        send_file(&mut stream, key, username, topic, &filename, shutdown);
+                        send_file(&mut outbox, topic, &filename);
                     }
                     Action::BroadcastPubkey => {
-                        broadcast_pubkey(&mut stream, key, username, shutdown);
+                        broadcast_pubkey(&mut outbox);
                     }
                 }
             }
@@ -133,27 +134,12 @@ fn stdin_writer(
     let _ = stream.shutdown(std::net::Shutdown::Both);
 }
 
-fn print_message(
-    stream: &mut UnixStream,
-    key: &[u8; 32],
-    username: &str,
-    line: &str,
-    cancel: &AtomicBool,
-) {
+fn print_message(outbox: &mut Outbox<UnixStream>, line: &str) {
     // Print own message locally (move cursor up to overwrite the prompt line)
     print!("\x1b[A\x1b[2K");
-    println!("{COLOR_SELF}{username}> {line}{COLOR_RESET}");
+    println!("{COLOR_SELF}{}> {line}{COLOR_RESET}", outbox.username());
 
-    let bytes = line.as_bytes();
-    let sent = chunking::send_payload(
-        stream,
-        key,
-        username,
-        MessageType::Text,
-        bytes,
-        bytes.len() as u64,
-        cancel,
-    );
+    let sent = outbox.send_bytes(MessageType::Text, line.as_bytes());
     report_send(sent, "message");
 }
 
@@ -178,14 +164,7 @@ fn report_send(sent: Result<SendOutcome, ChatError>, what: &str) -> bool {
     }
 }
 
-fn send_file(
-    stream: &mut UnixStream,
-    key: &[u8; 32],
-    username: &str,
-    _topic: &str,
-    filename: &str,
-    cancel: &AtomicBool,
-) {
+fn send_file(outbox: &mut Outbox<UnixStream>, _topic: &str, filename: &str) {
     let path = Path::new(filename);
     let basename = match path.file_name().and_then(|n| n.to_str()) {
         Some(n) => n,
@@ -217,21 +196,13 @@ fn send_file(
     }
 
     let reader = Cursor::new(header).chain(BufReader::new(file));
-    let sent = chunking::send_payload(
-        stream,
-        key,
-        username,
-        MessageType::File,
-        reader,
-        total_size,
-        cancel,
-    );
+    let sent = outbox.send(MessageType::File, reader, total_size);
     if report_send(sent, "file") {
         println!("{COLOR_SYSTEM}[you shared {basename}]{COLOR_RESET}");
     }
 }
 
-fn broadcast_pubkey(stream: &mut UnixStream, key: &[u8; 32], username: &str, cancel: &AtomicBool) {
+fn broadcast_pubkey(outbox: &mut Outbox<UnixStream>) {
     let pub_key_path = match config::ssh_pub_key_path() {
         Ok(p) => p,
         Err(e) => {
@@ -251,16 +222,7 @@ fn broadcast_pubkey(stream: &mut UnixStream, key: &[u8; 32], username: &str, can
         }
     };
 
-    let total_size = pubkey_bytes.len() as u64;
-    let sent = chunking::send_payload(
-        stream,
-        key,
-        username,
-        MessageType::PubkeyBroadcast,
-        pubkey_bytes.as_slice(),
-        total_size,
-        cancel,
-    );
+    let sent = outbox.send_bytes(MessageType::PubkeyBroadcast, &pubkey_bytes);
     if report_send(sent, "public key") {
         println!("{COLOR_SYSTEM}[public key broadcast sent]{COLOR_RESET}");
     }

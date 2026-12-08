@@ -80,39 +80,114 @@ pub enum SendOutcome {
     Cancelled,
 }
 
-/// Encrypt and send `total_size` bytes read from `reader` as a message of type `msg_type`.
-///
-/// A payload that fits in one frame is sent as a plain frame of `msg_type`. Anything larger is streamed from `reader` as a
-/// series of `Chunked` frames, so at most one chunk is held in memory at a time. `cancel` is checked before each chunk.
-pub fn send_payload(
-    stream: &mut impl Write,
-    key: &[u8; 32],
-    username: &str,
-    msg_type: MessageType,
-    mut reader: impl Read,
-    total_size: u64,
-    cancel: &AtomicBool,
-) -> Result<SendOutcome> {
-    if total_size <= MAX_SINGLE_PAYLOAD as u64 {
-        let payload = read_exactly(&mut reader, total_size as usize)?;
-        send_frame(stream, key, username, msg_type, &payload)?;
-        return outcome_for(&mut reader).map_err(Into::into);
-    }
-    send_chunked(stream, key, username, msg_type, reader, total_size, cancel)
-}
-
-/// Sends the chunks of one transfer and remembers how many have gone out.
-struct ChunkSender<'a, W: Write> {
+/// The sending side of a connection: the stream plus the key, username and cancel flag every outgoing frame needs.
+pub struct Outbox<'a, W: Write> {
     stream: &'a mut W,
     key: &'a [u8; 32],
     username: &'a str,
+    /// Checked before each chunk; once set, the send stops and receivers are told to drop it.
+    cancel: &'a AtomicBool,
+}
+
+impl<'a, W: Write> Outbox<'a, W> {
+    pub fn new(
+        stream: &'a mut W,
+        key: &'a [u8; 32],
+        username: &'a str,
+        cancel: &'a AtomicBool,
+    ) -> Self {
+        Self {
+            stream,
+            key,
+            username,
+            cancel,
+        }
+    }
+
+    pub fn username(&self) -> &str {
+        self.username
+    }
+
+    /// Encrypt and send an in-memory payload as a message of type `msg_type`.
+    pub fn send_bytes(&mut self, msg_type: MessageType, payload: &[u8]) -> Result<SendOutcome> {
+        self.send(msg_type, payload, payload.len() as u64)
+    }
+
+    /// Encrypt and send `total_size` bytes read from `reader` as a message of type `msg_type`.
+    ///
+    /// A payload that fits in one frame is sent as a plain frame of `msg_type`. Anything larger is streamed from `reader` as a
+    /// series of `Chunked` frames, so at most one chunk is held in memory at a time.
+    pub fn send(
+        &mut self,
+        msg_type: MessageType,
+        mut reader: impl Read,
+        total_size: u64,
+    ) -> Result<SendOutcome> {
+        if total_size <= MAX_SINGLE_PAYLOAD as u64 {
+            let payload = read_exactly(&mut reader, total_size as usize)?;
+            self.send_frame(msg_type, &payload)?;
+            return outcome_for(&mut reader).map_err(Into::into);
+        }
+        self.send_chunked(msg_type, reader, total_size)
+    }
+
+    fn send_chunked(
+        &mut self,
+        msg_type: MessageType,
+        mut reader: impl Read,
+        total_size: u64,
+    ) -> Result<SendOutcome> {
+        if total_size > MAX_TRANSFER_SIZE {
+            return Err(ChatError::Protocol(format!(
+                "message too large: {total_size} bytes (max {MAX_TRANSFER_SIZE})"
+            )));
+        }
+        let cancel = self.cancel;
+        let mut sender = ChunkSender {
+            outbox: self,
+            msg_type,
+            transfer_id: rand::rng().next_u64(),
+            total_size,
+            next_chunk: 0,
+        };
+        let chunk_len = MAX_CHUNK_DATA as u64;
+        // Stops at the first chunk that is not a plain success: a cancel or an error.
+        let stopped = (0..total_size.div_ceil(chunk_len))
+            .map(|index| {
+                if signal::shutdown_requested(cancel) {
+                    return Ok(SendOutcome::Cancelled);
+                }
+                let len = chunk_len.min(total_size - index * chunk_len) as usize;
+                sender
+                    .send(&read_exactly(&mut reader, len)?)
+                    .map(|()| SendOutcome::Complete)
+            })
+            .find(|step| !matches!(step, Ok(SendOutcome::Complete)));
+        match stopped {
+            None => outcome_for(&mut reader).map_err(Into::into),
+            Some(step) => {
+                sender.abort();
+                step
+            }
+        }
+    }
+
+    fn send_frame(&mut self, msg_type: MessageType, payload: &[u8]) -> Result<()> {
+        let encrypted = crypto::encrypt(self.key, self.username, payload)?;
+        protocol::write_message(self.stream, msg_type, &encrypted)
+    }
+}
+
+/// Sends the chunks of one transfer and remembers how many have gone out.
+struct ChunkSender<'o, 'a, W: Write> {
+    outbox: &'o mut Outbox<'a, W>,
     msg_type: MessageType,
     transfer_id: u64,
     total_size: u64,
     next_chunk: u32,
 }
 
-impl<W: Write> ChunkSender<'_, W> {
+impl<W: Write> ChunkSender<'_, '_, W> {
     fn send(&mut self, data: &[u8]) -> Result<()> {
         let chunk = ChunkedMessage {
             transfer_id: self.transfer_id,
@@ -121,13 +196,8 @@ impl<W: Write> ChunkSender<'_, W> {
             chunk: self.next_chunk,
             data,
         };
-        send_frame(
-            self.stream,
-            self.key,
-            self.username,
-            MessageType::Chunked,
-            &chunk.encode(),
-        )?;
+        self.outbox
+            .send_frame(MessageType::Chunked, &chunk.encode())?;
         self.next_chunk += 1;
         Ok(())
     }
@@ -141,51 +211,6 @@ impl<W: Write> ChunkSender<'_, W> {
     }
 }
 
-fn send_chunked(
-    stream: &mut impl Write,
-    key: &[u8; 32],
-    username: &str,
-    msg_type: MessageType,
-    mut reader: impl Read,
-    total_size: u64,
-    cancel: &AtomicBool,
-) -> Result<SendOutcome> {
-    if total_size > MAX_TRANSFER_SIZE {
-        return Err(ChatError::Protocol(format!(
-            "message too large: {total_size} bytes (max {MAX_TRANSFER_SIZE})"
-        )));
-    }
-    let mut sender = ChunkSender {
-        stream,
-        key,
-        username,
-        msg_type,
-        transfer_id: rand::rng().next_u64(),
-        total_size,
-        next_chunk: 0,
-    };
-    let chunk_len = MAX_CHUNK_DATA as u64;
-    // Stops at the first chunk that is not a plain success: a cancel or an error.
-    let stopped = (0..total_size.div_ceil(chunk_len))
-        .map(|index| {
-            if signal::shutdown_requested(cancel) {
-                return Ok(SendOutcome::Cancelled);
-            }
-            let len = chunk_len.min(total_size - index * chunk_len) as usize;
-            sender
-                .send(&read_exactly(&mut reader, len)?)
-                .map(|()| SendOutcome::Complete)
-        })
-        .find(|step| !matches!(step, Ok(SendOutcome::Complete)));
-    match stopped {
-        None => outcome_for(&mut reader).map_err(Into::into),
-        Some(step) => {
-            sender.abort();
-            step
-        }
-    }
-}
-
 /// `SourceGrew` if `reader` still has data after the announced size was read.
 fn outcome_for(reader: &mut impl Read) -> std::io::Result<SendOutcome> {
     let mut extra = [0u8; 1];
@@ -193,17 +218,6 @@ fn outcome_for(reader: &mut impl Read) -> std::io::Result<SendOutcome> {
         0 => SendOutcome::Complete,
         _ => SendOutcome::SourceGrew,
     })
-}
-
-fn send_frame(
-    stream: &mut impl Write,
-    key: &[u8; 32],
-    username: &str,
-    msg_type: MessageType,
-    payload: &[u8],
-) -> Result<()> {
-    let encrypted = crypto::encrypt(key, username, payload)?;
-    protocol::write_message(stream, msg_type, &encrypted)
 }
 
 fn read_exactly(reader: &mut impl Read, len: usize) -> Result<Vec<u8>> {
@@ -235,16 +249,9 @@ mod tests {
 
     fn send(payload: &[u8]) -> Vec<(MessageType, Vec<u8>)> {
         let mut wire = Vec::new();
-        send_payload(
-            &mut wire,
-            &KEY,
-            "alice",
-            MessageType::File,
-            payload,
-            payload.len() as u64,
-            &AtomicBool::new(false),
-        )
-        .unwrap();
+        Outbox::new(&mut wire, &KEY, "alice", &AtomicBool::new(false))
+            .send_bytes(MessageType::File, payload)
+            .unwrap();
         frames(wire)
     }
 
@@ -314,16 +321,9 @@ mod tests {
         let payload = vec![0u8; MAX_SINGLE_PAYLOAD + 1];
         let mut wire = Vec::new();
         let long_name = "u".repeat(255);
-        send_payload(
-            &mut wire,
-            &KEY,
-            &long_name,
-            MessageType::File,
-            payload.as_slice(),
-            payload.len() as u64,
-            &AtomicBool::new(false),
-        )
-        .unwrap();
+        Outbox::new(&mut wire, &KEY, &long_name, &AtomicBool::new(false))
+            .send_bytes(MessageType::File, &payload)
+            .unwrap();
         let mut cursor = Cursor::new(wire);
         let count = std::iter::from_fn(|| protocol::read_message(&mut cursor).unwrap()).count();
         assert_eq!(count, 2);
@@ -335,30 +335,19 @@ mod tests {
         let mut wire = Vec::new();
         let claimed = (MAX_CHUNK_DATA * 2) as u64;
         assert!(
-            send_payload(
-                &mut wire,
-                &KEY,
-                "alice",
-                MessageType::File,
-                payload.as_slice(),
-                claimed,
-                &AtomicBool::new(false)
-            )
-            .is_err()
+            Outbox::new(&mut wire, &KEY, "alice", &AtomicBool::new(false))
+                .send(MessageType::File, payload.as_slice(), claimed)
+                .is_err()
         );
     }
 
     #[test]
     fn oversized_transfer_is_rejected_before_sending() {
         let mut wire = Vec::new();
-        let result = send_payload(
-            &mut wire,
-            &KEY,
-            "alice",
+        let result = Outbox::new(&mut wire, &KEY, "alice", &AtomicBool::new(false)).send(
             MessageType::File,
             std::io::empty(),
             MAX_TRANSFER_SIZE + 1,
-            &AtomicBool::new(false),
         );
         assert!(result.is_err());
         assert!(wire.is_empty());
@@ -392,16 +381,9 @@ mod tests {
             flag: &cancel,
         };
         let mut wire = Vec::new();
-        let outcome = send_payload(
-            &mut wire,
-            &KEY,
-            "alice",
-            MessageType::File,
-            reader,
-            payload_len as u64,
-            &cancel,
-        )
-        .unwrap();
+        let outcome = Outbox::new(&mut wire, &KEY, "alice", &cancel)
+            .send(MessageType::File, reader, payload_len as u64)
+            .unwrap();
         (outcome, frames(wire))
     }
 
@@ -424,15 +406,8 @@ mod tests {
     fn cancel_before_first_chunk_sends_nothing() {
         let payload = vec![0u8; MAX_CHUNK_DATA * 2];
         let mut wire = Vec::new();
-        let outcome = send_payload(
-            &mut wire,
-            &KEY,
-            "alice",
-            MessageType::File,
-            payload.as_slice(),
-            payload.len() as u64,
-            &AtomicBool::new(true),
-        );
+        let outcome = Outbox::new(&mut wire, &KEY, "alice", &AtomicBool::new(true))
+            .send_bytes(MessageType::File, &payload);
         assert_eq!(outcome.unwrap(), SendOutcome::Cancelled);
         assert!(wire.is_empty());
     }
@@ -442,14 +417,10 @@ mod tests {
         let payload = vec![0u8; MAX_CHUNK_DATA + 10];
         let mut wire = Vec::new();
         let claimed = (MAX_CHUNK_DATA * 2) as u64;
-        let result = send_payload(
-            &mut wire,
-            &KEY,
-            "alice",
+        let result = Outbox::new(&mut wire, &KEY, "alice", &AtomicBool::new(false)).send(
             MessageType::File,
             payload.as_slice(),
             claimed,
-            &AtomicBool::new(false),
         );
         assert!(result.is_err());
         let sent = frames(wire);
@@ -465,24 +436,17 @@ mod tests {
         let payload = vec![1u8; MAX_CHUNK_DATA + 10];
         let mut wire = Vec::new();
         let announced = (MAX_CHUNK_DATA + 5) as u64;
-        let outcome = send_payload(
-            &mut wire,
-            &KEY,
-            "a",
+        let outcome = Outbox::new(&mut wire, &KEY, "a", &AtomicBool::new(false)).send(
             MessageType::File,
             payload.as_slice(),
             announced,
-            &AtomicBool::new(false),
         );
         assert_eq!(outcome.unwrap(), SendOutcome::SourceGrew);
-        let small = send_payload(
-            &mut Vec::new(),
-            &KEY,
-            "a",
+        let mut small_wire = Vec::new();
+        let small = Outbox::new(&mut small_wire, &KEY, "a", &AtomicBool::new(false)).send(
             MessageType::File,
             &b"abc"[..],
             2,
-            &AtomicBool::new(false),
         );
         assert_eq!(small.unwrap(), SendOutcome::SourceGrew);
     }
