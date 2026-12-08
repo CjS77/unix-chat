@@ -26,6 +26,4 @@ sha2 = "0.10"
 curve25519-dalek = "4"
 ssh-key = { version = "0.6", features = ["ed25519"] }
 zeroize = { version = "1", features = ["derive"] }
-
-[dev-dependencies]
 tempfile = "3"

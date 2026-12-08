@@ -10,6 +10,8 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use tempfile::NamedTempFile;
+
 use crate::chunking::{self, ChunkedMessage};
 use crate::error::{ChatError, IoResultExt, Result};
 use crate::protocol::MessageType;
@@ -81,36 +83,42 @@ pub fn save_file(dir: &Path, name: &str, content: &[u8]) -> Result<PathBuf> {
     Ok(dest)
 }
 
-/// Create a new file that does not overwrite any existing file.
-/// Tries `name`, then `stem-1.ext`, `stem-2.ext`, etc.
-/// Uses `create_new` (O_EXCL) so the creation is race-free.
-pub fn create_unique_file(dir: &Path, name: &str) -> Result<(File, PathBuf)> {
+/// Candidate file names for `name`, in the order they are tried: `name`, then `stem-1.ext`, `stem-2.ext`, etc.
+fn candidate_names(name: &str) -> impl Iterator<Item = String> + '_ {
     let stem = Path::new(name)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(name);
     let ext = Path::new(name).extension().and_then(|s| s.to_str());
-    let candidates = std::iter::once(name.to_string()).chain((1..1000u32).map(|n| match ext {
+    std::iter::once(name.to_string()).chain((1..1000u32).map(move |n| match ext {
         Some(e) => format!("{stem}-{n}.{e}"),
         None => format!("{stem}-{n}"),
-    }));
+    }))
+}
+
+/// The error for when every name from `candidate_names` already exists in `dir`.
+fn all_names_taken(dir: &Path, name: &str) -> ChatError {
+    ChatError::Io {
+        source: ErrorKind::AlreadyExists.into(),
+        context: format!(
+            "all candidate names for '{name}' in '{}' are taken",
+            dir.display()
+        ),
+    }
+}
+
+/// Create a new file that does not overwrite any existing file, trying the names from `candidate_names`.
+/// Uses `create_new` (O_EXCL) so the creation is race-free.
+pub fn create_unique_file(dir: &Path, name: &str) -> Result<(File, PathBuf)> {
     // Only a name collision moves on to the next candidate; any other failure would repeat for every name.
-    candidates
+    candidate_names(name)
         .map(|candidate| dir.join(candidate))
         .find_map(|path| match File::create_new(&path) {
             Ok(file) => Some(Ok((file, path))),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => None,
             Err(e) => Some(Err(e).io_path_context(&path, "creating")),
         })
-        .unwrap_or_else(|| {
-            Err(ChatError::Io {
-                source: ErrorKind::AlreadyExists.into(),
-                context: format!(
-                    "all candidate names for '{name}' in '{}' are taken",
-                    dir.display()
-                ),
-            })
-        })
+        .unwrap_or_else(|| Err(all_names_taken(dir, name)))
 }
 
 /// Rebuilds chunked messages from the chunks of every sender in a topic.
@@ -235,12 +243,17 @@ impl Reassembler {
     }
 }
 
-/// Whether `name` is a spool file name: `.` + 16 lowercase hex digits + `.part`.
+/// Every spool file name is `SPOOL_PREFIX`, `SPOOL_RAND_LEN` random alphanumeric characters, then `SPOOL_SUFFIX`.
+const SPOOL_PREFIX: &str = ".uc-";
+const SPOOL_SUFFIX: &str = ".part";
+const SPOOL_RAND_LEN: usize = 12;
+
+/// Whether `name` is a spool file name, as created by `Spool::create`.
 fn is_part_file_name(name: &str) -> bool {
-    name.strip_prefix('.')
-        .and_then(|rest| rest.strip_suffix(".part"))
+    name.strip_prefix(SPOOL_PREFIX)
+        .and_then(|rest| rest.strip_suffix(SPOOL_SUFFIX))
         .is_some_and(|id| {
-            id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            id.len() == SPOOL_RAND_LEN && id.bytes().all(|b| b.is_ascii_alphanumeric())
         })
 }
 
@@ -351,13 +364,12 @@ impl Sink {
     }
 }
 
-/// A file being received, written to a hidden `.part` file next to where it will end up. The open file holds an exclusive
-/// `flock` for as long as the spool lives, which marks it as in use to other receivers' sweeps.
+/// A file being received, written to a hidden `.part` temp file next to where it will end up. The temp file deletes itself
+/// when dropped. Its open handle holds an exclusive `flock` for as long as the spool lives, which marks it as in use to
+/// other receivers' sweeps.
 struct Spool {
-    file: File,
+    file: NamedTempFile,
     dir: PathBuf,
-    /// `None` once the file has been moved into place; otherwise deleted on drop.
-    tmp_path: Option<PathBuf>,
     name: String,
     /// Length of the name header at the start of chunk 0, which is not part of the file content.
     header_len: usize,
@@ -367,18 +379,20 @@ impl Spool {
     fn create(dir: &Path, chunk: &ChunkedMessage) -> Result<Self> {
         let (name, header_len) = parse_file_header(chunk.data)?;
         std::fs::create_dir_all(dir).io_path_context(dir, "creating directory")?;
-        let tmp_path = dir.join(format!(".{:016x}.part", chunk.transfer_id));
-        let file = File::create_new(&tmp_path).io_path_context(&tmp_path, "creating")?;
-        file.try_lock()
+        let file = tempfile::Builder::new()
+            .prefix(SPOOL_PREFIX)
+            .suffix(SPOOL_SUFFIX)
+            .rand_bytes(SPOOL_RAND_LEN)
+            .tempfile_in(dir)
+            .io_path_context(dir, "creating spool file in")?;
+        // On failure `file` is dropped, which deletes it.
+        file.as_file()
+            .try_lock()
             .map_err(std::io::Error::from)
-            .io_path_context(&tmp_path, "locking")
-            .inspect_err(|_| {
-                let _ = std::fs::remove_file(&tmp_path);
-            })?;
+            .io_path_context(file.path(), "locking")?;
         Ok(Self {
             file,
             dir: dir.to_path_buf(),
-            tmp_path: Some(tmp_path),
             name,
             header_len,
         })
@@ -389,41 +403,36 @@ impl Spool {
             0 => &chunk.data[self.header_len..],
             _ => chunk.data,
         };
-        let tmp_path = self.tmp_path.as_deref().expect("spool is not finished");
+        let path = self.file.path().to_path_buf();
         self.file
             .write_all(content)
-            .io_path_context(tmp_path, "writing")
+            .io_path_context(&path, "writing")
     }
 
-    /// Move the finished file to a free name in the spool directory. The rename stays within one directory, so it is
-    /// atomic and copies no data.
-    fn finish(mut self) -> Result<Event> {
-        let tmp_path = self.tmp_path.take().expect("spool is not finished");
-        let result = Self::move_into_place(&self.dir, &self.name, &tmp_path);
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp_path);
+    /// Move the finished file to a free name in the spool directory. `persist_noclobber` links the file into place
+    /// atomically without overwriting, so a taken name just moves on to the next candidate. On failure the temp file is
+    /// dropped and deleted.
+    fn finish(self) -> Result<Event> {
+        let Self {
+            dir,
+            name,
+            mut file,
+            ..
+        } = self;
+        for candidate in candidate_names(&name) {
+            let dest = dir.join(candidate);
+            match file.persist_noclobber(&dest) {
+                Ok(_) => {
+                    return Ok(Event::FileReceived {
+                        name: name.clone(),
+                        path: dest,
+                    });
+                }
+                Err(e) if e.error.kind() == ErrorKind::AlreadyExists => file = e.file,
+                Err(e) => return Err(e.error).io_path_context(&dest, "moving into place"),
+            }
         }
-        let name = std::mem::take(&mut self.name);
-        result.map(|path| Event::FileReceived { name, path })
-    }
-
-    fn move_into_place(dir: &Path, name: &str, tmp_path: &Path) -> Result<PathBuf> {
-        // Reserve a unique name with O_EXCL, then rename over the empty placeholder.
-        let (_, dest) = create_unique_file(dir, name)?;
-        std::fs::rename(tmp_path, &dest)
-            .io_path_context(&dest, "renaming into")
-            .inspect_err(|_| {
-                let _ = std::fs::remove_file(&dest);
-            })?;
-        Ok(dest)
-    }
-}
-
-impl Drop for Spool {
-    fn drop(&mut self) {
-        if let Some(path) = &self.tmp_path {
-            let _ = std::fs::remove_file(path);
-        }
+        Err(all_names_taken(&dir, &name))
     }
 }
 
@@ -784,15 +793,17 @@ mod tests {
     #[test]
     fn stale_part_file_is_swept_on_startup() {
         let dir = tempfile::tempdir().unwrap();
-        let stale = stale_file(dir.path(), ".0123456789abcdef.part");
+        let stale = stale_file(dir.path(), ".uc-AbC123xyz789.part");
         let kept = [
             ".hidden",
-            ".0123456789abcdef.part.bak",
-            ".0123456789ABCDEF.part",
-            ".0123456789abcde.part",
-            ".0123456789abcdeg.part",
-            "0123456789abcdef.part",
-            ".0123456789abcdef0.part",
+            ".uc-AbC123xyz789.part.bak",
+            ".uc-AbC123xyz78.part",
+            ".uc-AbC123xyz7890.part",
+            ".uc-AbC123xyz78_.part",
+            ".uc-AbC123xyz78-.part",
+            "uc-AbC123xyz789.part",
+            ".AbC123xyz789.part",
+            ".0123456789abcdef.part",
         ]
         .map(|name| stale_file(dir.path(), name));
 
@@ -805,7 +816,7 @@ mod tests {
     #[test]
     fn recently_modified_part_file_is_not_swept() {
         let dir = tempfile::tempdir().unwrap();
-        let recent = dir.path().join(".0123456789abcdef.part");
+        let recent = dir.path().join(".uc-AbC123xyz789.part");
         File::create(&recent).unwrap();
         Reassembler::new(Some(dir.path().to_path_buf()));
         assert!(recent.exists());
@@ -817,7 +828,10 @@ mod tests {
         let payload = file_payload("f.bin", &[0u8; 3000]);
         let parts = chunks(0x0123_4567_89ab_cdef, MessageType::File, &payload, 1000);
         r.accept("alice", &parts[0]).unwrap();
-        let part = dir.path().join(".0123456789abcdef.part");
+        let part = part_files(dir.path()).pop().unwrap();
+        assert!(is_part_file_name(
+            part.file_name().unwrap().to_str().unwrap()
+        ));
         File::options()
             .write(true)
             .open(&part)
