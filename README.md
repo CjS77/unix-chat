@@ -69,7 +69,7 @@ The chunk header is part of the encrypted plaintext, so it is authenticated. Chu
 different senders may interleave and are told apart by sender and transfer ID. A received file is written to a hidden
 `.<transfer-id>.part` file in the shared directory as chunks arrive, then renamed into place when complete. A partial file is deleted
 if the transfer fails, the sender starts another message, or the receiver exits. Messages that fit in one frame are sent as before, so
-older clients still receive them.
+older clients still receive them. An older client prints `Received unknown message type 0x0004, ignoring` for each chunk it gets.
 
 A sender that gives up on a transfer after chunk 0 (Ctrl-C, a read error, a socket error) sends one more chunk with the same transfer
 ID, the next chunk index, and **no data**. Receivers drop that transfer and delete its `.part` file. Data-less chunks are otherwise
@@ -264,7 +264,7 @@ Connected to alice!
 - **`--password` requires an environment variable** -- `--password` takes the name of an environment variable containing the password,
   not the password itself. This avoids leaking the password in process listings (`ps aux`).
 - **Transfer size limits** -- frames are capped at 1 MiB; larger messages are sent in chunks. Shared files are capped at 4 GiB, and
-  other chunked messages at 16 MiB. Older clients ignore chunked frames, so they only receive files that fit in one frame.
+  other chunked messages at 16 MiB. Older clients do not understand chunked frames: they print `Received unknown message type 0x0004, ignoring` for every chunk and discard it, so they only receive files that fit in one frame (a 4 GiB file produces about 4,000 such lines).
 - **Socket creation race (TOCTOU)** -- a small window exists between removing a stale socket and binding a new one.  A local attacker
   who can write to the socket directory could theoretically exploit this to intercept connections. The window is very narrow and
   requires precise timing.
