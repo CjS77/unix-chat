@@ -67,7 +67,7 @@ The maximum frame payload size is **1 MiB** (1,048,576 bytes). A message whose e
 
 The chunk header is part of the encrypted plaintext, so it is authenticated. Chunks of one transfer arrive in order; chunks from
 different senders may interleave and are told apart by sender and transfer ID. A received file is written to a hidden
-`.<transfer-id>.part` file in the shared directory as chunks arrive, then renamed into place when complete. A partial file is deleted
+`.uc-<random>.part` file in the shared directory as chunks arrive, then renamed into place when complete. A partial file is deleted
 if the transfer fails, the sender starts another message, or the receiver exits cleanly. A receiver that is killed leaves its
 partial file behind; the next client to start on that topic deletes it. Each receiver holds an exclusive `flock` on its partial
 files, so a starting client never deletes one that another running client is still writing. Messages that fit in one frame are
