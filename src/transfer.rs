@@ -96,22 +96,23 @@ pub fn create_unique_file(dir: &Path, name: &str) -> Result<(File, PathBuf)> {
         Some(e) => format!("{stem}-{n}.{e}"),
         None => format!("{stem}-{n}"),
     }));
-    for candidate in candidates {
-        let path = dir.join(candidate);
-        match File::create_new(&path) {
-            Ok(file) => return Ok((file, path)),
-            // Only a name collision moves on to the next candidate; any other failure would repeat for every name.
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e).io_path_context(&path, "creating"),
-        }
-    }
-    Err(ChatError::Io {
-        source: ErrorKind::AlreadyExists.into(),
-        context: format!(
-            "all candidate names for '{name}' in '{}' are taken",
-            dir.display()
-        ),
-    })
+    // Only a name collision moves on to the next candidate; any other failure would repeat for every name.
+    candidates
+        .map(|candidate| dir.join(candidate))
+        .find_map(|path| match File::create_new(&path) {
+            Ok(file) => Some(Ok((file, path))),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => None,
+            Err(e) => Some(Err(e).io_path_context(&path, "creating")),
+        })
+        .unwrap_or_else(|| {
+            Err(ChatError::Io {
+                source: ErrorKind::AlreadyExists.into(),
+                context: format!(
+                    "all candidate names for '{name}' in '{}' are taken",
+                    dir.display()
+                ),
+            })
+        })
 }
 
 /// Rebuilds chunked messages from the chunks of every sender in a topic.
@@ -439,27 +440,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn create_unique_file_returns_non_collision_error_at_once() {
-        let dir = std::env::temp_dir().join(format!("unix-chat-k2-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let err = create_unique_file(&dir, &"a".repeat(300)).unwrap_err();
-        std::fs::remove_dir_all(&dir).unwrap();
+    fn create_unique_file_returns_non_collision_error_after_one_attempt() {
+        // The first candidate fails with NotFound; `f-1.txt` would succeed, so a retry loop would not error.
+        let dir = tempfile::tempdir().unwrap();
+        let err = create_unique_file(dir.path(), "missing-subdir/f.txt").unwrap_err();
+        let attempted = dir.path().join("missing-subdir/f.txt");
         assert!(
-            matches!(&err, ChatError::Io { source, .. } if source.kind() != ErrorKind::AlreadyExists),
+            matches!(&err, ChatError::Io { source, context }
+                if source.kind() == ErrorKind::NotFound && context.contains(attempted.to_str().unwrap())),
             "{err:?}"
         );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
     fn create_unique_file_skips_existing_names() {
-        let dir = std::env::temp_dir().join(format!("unix-chat-k2b-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("f.txt"), b"x").unwrap();
-        let (_, path) = create_unique_file(&dir, "f.txt").unwrap();
-        let kept = std::fs::read(dir.join("f.txt")).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.txt"), b"x").unwrap();
+        let (_, path) = create_unique_file(dir.path(), "f.txt").unwrap();
         assert_eq!(path.file_name().unwrap(), "f-1.txt");
-        assert_eq!(kept, b"x");
+        assert_eq!(std::fs::read(dir.path().join("f.txt")).unwrap(), b"x");
     }
 
     fn file_payload(name: &str, content: &[u8]) -> Vec<u8> {
