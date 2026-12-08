@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{ErrorKind, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -403,36 +404,33 @@ impl Spool {
             0 => &chunk.data[self.header_len..],
             _ => chunk.data,
         };
-        let path = self.file.path().to_path_buf();
-        self.file
+        (&self.file)
             .write_all(content)
-            .io_path_context(&path, "writing")
+            .io_path_context(self.file.path(), "writing")
     }
 
-    /// Move the finished file to a free name in the spool directory. `persist_noclobber` links the file into place
+    /// Move the finished file to a free name in the spool directory. `persist_noclobber` renames the file into place
     /// atomically without overwriting, so a taken name just moves on to the next candidate. On failure the temp file is
     /// dropped and deleted.
     fn finish(self) -> Result<Event> {
         let Self {
-            dir,
-            name,
-            mut file,
-            ..
+            dir, name, file, ..
         } = self;
-        for candidate in candidate_names(&name) {
-            let dest = dir.join(candidate);
-            match file.persist_noclobber(&dest) {
-                Ok(_) => {
-                    return Ok(Event::FileReceived {
-                        name: name.clone(),
-                        path: dest,
-                    });
+        let placed = candidate_names(&name)
+            .map(|c| dir.join(c))
+            .try_fold(file, |file, dest| match file.persist_noclobber(&dest) {
+                Ok(_) => ControlFlow::Break(Ok(dest)),
+                Err(e) if e.error.kind() == ErrorKind::AlreadyExists => {
+                    ControlFlow::Continue(e.file)
                 }
-                Err(e) if e.error.kind() == ErrorKind::AlreadyExists => file = e.file,
-                Err(e) => return Err(e.error).io_path_context(&dest, "moving into place"),
-            }
+                Err(e) => {
+                    ControlFlow::Break(Err(e.error).io_path_context(&dest, "moving into place"))
+                }
+            });
+        match placed {
+            ControlFlow::Break(result) => result.map(|path| Event::FileReceived { name, path }),
+            ControlFlow::Continue(_) => Err(all_names_taken(&dir, &name)),
         }
-        Err(all_names_taken(&dir, &name))
     }
 }
 
@@ -699,12 +697,16 @@ mod tests {
     fn oldest_transfer_is_evicted_when_full() {
         let (dir, mut r) = setup();
         let payload = file_payload("f.bin", &[0u8; 3000]);
+        let mut evicted = PathBuf::new();
         (0..=MAX_PENDING as u64).for_each(|id| {
             let first = chunks(id, MessageType::File, &payload, 1000).remove(0);
             r.accept(&format!("user{id}"), &first).unwrap();
+            if id == 0 {
+                evicted = part_files(dir.path()).pop().unwrap();
+            }
         });
         assert_eq!(part_files(dir.path()).len(), MAX_PENDING);
-        assert!(!dir.path().join(format!(".{:016x}.part", 0)).exists());
+        assert!(!evicted.exists());
     }
 
     #[test]
