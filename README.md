@@ -68,8 +68,11 @@ The maximum frame payload size is **1 MiB** (1,048,576 bytes). A message whose e
 The chunk header is part of the encrypted plaintext, so it is authenticated. Chunks of one transfer arrive in order; chunks from
 different senders may interleave and are told apart by sender and transfer ID. A received file is written to a hidden
 `.<transfer-id>.part` file in the shared directory as chunks arrive, then renamed into place when complete. A partial file is deleted
-if the transfer fails, the sender starts another message, or the receiver exits. Messages that fit in one frame are sent as before, so
-older clients still receive them. An older client prints `Received unknown message type 0x0004, ignoring` for each chunk it gets.
+if the transfer fails, the sender starts another message, or the receiver exits cleanly. A receiver that is killed leaves its
+partial file behind; the next client to start on that topic deletes it. Each receiver holds an exclusive `flock` on its partial
+files, so a starting client never deletes one that another running client is still writing. Messages that fit in one frame are
+sent as before, so older clients still receive them. An older client prints `Received unknown message type 0x0004, ignoring` for
+each chunk it gets.
 
 A sender that gives up on a transfer after chunk 0 (Ctrl-C, a read error, a socket error) sends one more chunk with the same transfer
 ID, the next chunk index, and **no data**. Receivers drop that transfer and delete its `.part` file. Data-less chunks are otherwise

@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::chunking::{ChunkedMessage, MAX_TRANSFER_SIZE};
 use crate::error::{ChatError, IoResultExt, Result};
@@ -17,6 +18,10 @@ pub const MAX_IN_MEMORY: u64 = 16 * 1024 * 1024;
 
 /// Most transfers in progress at once; the oldest is dropped to make room for a new one.
 const MAX_PENDING: usize = 8;
+
+/// Partial files modified more recently than this are never swept. A spool file is locked a moment after it is created,
+/// and this keeps a sweep from deleting one in that gap.
+const SWEEP_GRACE: Duration = Duration::from_secs(60);
 
 /// What a received chunk led to.
 #[derive(Debug, PartialEq, Eq)]
@@ -96,7 +101,11 @@ pub struct Reassembler {
 }
 
 impl Reassembler {
+    /// Create a reassembler, first deleting partial files left in `spool_dir` by receivers that died mid-transfer.
     pub fn new(spool_dir: Option<PathBuf>) -> Self {
+        if let Some(dir) = &spool_dir {
+            sweep_stale_parts(dir);
+        }
         Self {
             spool_dir,
             pending: HashMap::new(),
@@ -195,6 +204,42 @@ impl Reassembler {
     }
 }
 
+/// Whether `name` is a spool file name: `.` + 16 lowercase hex digits + `.part`.
+fn is_part_file_name(name: &str) -> bool {
+    name.strip_prefix('.')
+        .and_then(|rest| rest.strip_suffix(".part"))
+        .is_some_and(|id| {
+            id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
+/// Delete abandoned partial files in `dir`. A live spool holds an exclusive `flock` on its file, so a file that cannot be
+/// locked belongs to a running receiver (possibly another client on the same topic) and is left alone. Failures are
+/// ignored: the sweep only reclaims space.
+fn sweep_stale_parts(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(is_part_file_name))
+        .map(|e| e.path())
+        .for_each(|path| remove_if_abandoned(&path));
+}
+
+fn remove_if_abandoned(path: &Path) {
+    let Ok(file) = File::open(path) else {
+        return;
+    };
+    let recently_modified = file
+        .metadata()
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| !t.elapsed().is_ok_and(|age| age >= SWEEP_GRACE));
+    if !recently_modified && file.try_lock().is_ok() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 struct Transfer {
     sink: Sink,
     msg_type: MessageType,
@@ -282,7 +327,8 @@ impl Sink {
     }
 }
 
-/// A file being received, written to a hidden `.part` file next to where it will end up.
+/// A file being received, written to a hidden `.part` file next to where it will end up. The open file holds an exclusive
+/// `flock` for as long as the spool lives, which marks it as in use to other receivers' sweeps.
 struct Spool {
     file: File,
     dir: PathBuf,
@@ -299,6 +345,12 @@ impl Spool {
         std::fs::create_dir_all(dir).io_path_context(dir, "creating directory")?;
         let tmp_path = dir.join(format!(".{:016x}.part", chunk.transfer_id));
         let file = File::create_new(&tmp_path).io_path_context(&tmp_path, "creating")?;
+        file.try_lock()
+            .map_err(std::io::Error::from)
+            .io_path_context(&tmp_path, "locking")
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp_path);
+            })?;
         Ok(Self {
             file,
             dir: dir.to_path_buf(),
@@ -649,6 +701,70 @@ mod tests {
         assert!(
             r.accept("alice", &chunks(1, MessageType::File, &payload, 10)[0])
                 .is_err()
+        );
+    }
+
+    /// Create `name` in `dir` with a modification time older than the sweep grace period.
+    fn stale_file(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        let file = File::create(&path).unwrap();
+        let old = std::time::SystemTime::now() - SWEEP_GRACE * 2;
+        file.set_modified(old).unwrap();
+        path
+    }
+
+    #[test]
+    fn stale_part_file_is_swept_on_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = stale_file(dir.path(), ".0123456789abcdef.part");
+        let kept = [
+            ".hidden",
+            ".0123456789abcdef.part.bak",
+            ".0123456789ABCDEF.part",
+            ".0123456789abcde.part",
+            ".0123456789abcdeg.part",
+            "0123456789abcdef.part",
+            ".0123456789abcdef0.part",
+        ]
+        .map(|name| stale_file(dir.path(), name));
+
+        Reassembler::new(Some(dir.path().to_path_buf()));
+
+        assert!(!stale.exists());
+        assert!(kept.iter().all(|p| p.exists()));
+    }
+
+    #[test]
+    fn recently_modified_part_file_is_not_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        let recent = dir.path().join(".0123456789abcdef.part");
+        File::create(&recent).unwrap();
+        Reassembler::new(Some(dir.path().to_path_buf()));
+        assert!(recent.exists());
+    }
+
+    #[test]
+    fn live_spool_file_is_not_swept_by_another_reassembler() {
+        let (dir, mut r) = setup();
+        let payload = file_payload("f.bin", &[0u8; 3000]);
+        let parts = chunks(0x0123_4567_89ab_cdef, MessageType::File, &payload, 1000);
+        r.accept("alice", &parts[0]).unwrap();
+        let part = dir.path().join(".0123456789abcdef.part");
+        File::options()
+            .write(true)
+            .open(&part)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - SWEEP_GRACE * 2)
+            .unwrap();
+
+        Reassembler::new(Some(dir.path().to_path_buf()));
+        assert!(part.exists());
+
+        let events = feed(&mut r, "alice", &parts[1..]);
+        assert!(matches!(events.last(), Some(Event::FileReceived { .. })));
+        assert_eq!(
+            std::fs::read(dir.path().join("f.bin")).unwrap(),
+            vec![0u8; 3000]
         );
     }
 
