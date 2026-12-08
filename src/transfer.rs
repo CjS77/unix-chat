@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -92,19 +92,26 @@ pub fn create_unique_file(dir: &Path, name: &str) -> Result<(File, PathBuf)> {
         .and_then(|s| s.to_str())
         .unwrap_or(name);
     let ext = Path::new(name).extension().and_then(|s| s.to_str());
-    std::iter::once(name.to_string())
-        .chain((1..1000u32).map(|n| match ext {
-            Some(e) => format!("{stem}-{n}.{e}"),
-            None => format!("{stem}-{n}"),
-        }))
-        .map(|candidate| dir.join(candidate))
-        .find_map(|path| File::create_new(&path).ok().map(|f| (f, path)))
-        .ok_or_else(|| {
-            ChatError::Protocol(format!(
-                "cannot create a file for '{name}' in '{}'",
-                dir.display()
-            ))
-        })
+    let candidates = std::iter::once(name.to_string()).chain((1..1000u32).map(|n| match ext {
+        Some(e) => format!("{stem}-{n}.{e}"),
+        None => format!("{stem}-{n}"),
+    }));
+    for candidate in candidates {
+        let path = dir.join(candidate);
+        match File::create_new(&path) {
+            Ok(file) => return Ok((file, path)),
+            // Only a name collision moves on to the next candidate; any other failure would repeat for every name.
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).io_path_context(&path, "creating"),
+        }
+    }
+    Err(ChatError::Io {
+        source: ErrorKind::AlreadyExists.into(),
+        context: format!(
+            "all candidate names for '{name}' in '{}' are taken",
+            dir.display()
+        ),
+    })
 }
 
 /// Rebuilds chunked messages from the chunks of every sender in a topic.
@@ -430,6 +437,30 @@ impl Drop for Spool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_unique_file_returns_non_collision_error_at_once() {
+        let dir = std::env::temp_dir().join(format!("unix-chat-k2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = create_unique_file(&dir, &"a".repeat(300)).unwrap_err();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            matches!(&err, ChatError::Io { source, .. } if source.kind() != ErrorKind::AlreadyExists),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn create_unique_file_skips_existing_names() {
+        let dir = std::env::temp_dir().join(format!("unix-chat-k2b-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f.txt"), b"x").unwrap();
+        let (_, path) = create_unique_file(&dir, "f.txt").unwrap();
+        let kept = std::fs::read(dir.join("f.txt")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(path.file_name().unwrap(), "f-1.txt");
+        assert_eq!(kept, b"x");
+    }
 
     fn file_payload(name: &str, content: &[u8]) -> Vec<u8> {
         let mut payload = encode_file_header(name).unwrap();
