@@ -228,8 +228,6 @@ fn broadcast_pubkey(outbox: &mut Outbox<UnixStream>) {
     }
 }
 
-/// Strip control characters that could manipulate the terminal.
-/// Preserves printable ASCII, newlines, and valid multi-byte UTF-8.
 /// Every system notice passes through here, so text from a peer (filenames inside error messages)
 /// cannot inject terminal escape sequences.
 fn format_notice(msg: &str) -> String {
@@ -237,6 +235,8 @@ fn format_notice(msg: &str) -> String {
     format!("{COLOR_SYSTEM}{safe}{COLOR_RESET}")
 }
 
+/// Strip control characters that could manipulate the terminal.
+/// Preserves printable ASCII, newlines, and valid multi-byte UTF-8.
 fn sanitize_for_terminal(input: &str) -> String {
     input
         .chars()
@@ -565,11 +565,9 @@ mod tests {
 
     #[test]
     fn format_notice_strips_escape() {
-        let out = format_notice("bad \x1b[31mname");
-        let inner = out
-            .strip_prefix(COLOR_SYSTEM)
-            .and_then(|s| s.strip_suffix(COLOR_RESET))
-            .unwrap();
-        assert!(!inner.contains('\x1b'));
+        assert_eq!(
+            format_notice("bad \x1b[31mname"),
+            format!("{COLOR_SYSTEM}bad [31mname{COLOR_RESET}")
+        );
     }
 }
