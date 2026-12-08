@@ -259,7 +259,7 @@ fn socket_reader(
     shutdown: &AtomicBool,
     printer: impl rustyline::ExternalPrinter,
 ) {
-    let mut reader = std::io::BufReader::new(stream);
+    let mut reader = BufReader::new(stream);
     let shared_dir = shared_dir(topic);
     let mut inbox = Inbox {
         key,
