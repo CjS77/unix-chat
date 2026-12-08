@@ -48,7 +48,7 @@ const MAX_FILENAME_BYTES: usize = 255;
 
 /// Build the `[u16 BE name_len][name]` header of a file payload; the inverse of `parse_file_header`.
 /// Fails if the name exceeds `MAX_FILENAME_BYTES`, which the receiver would reject anyway.
-pub fn encode_file_header(name: &str) -> Result<Vec<u8>> {
+pub(crate) fn encode_file_header(name: &str) -> Result<Vec<u8>> {
     if name.len() > MAX_FILENAME_BYTES {
         return Err(ChatError::Protocol("filename too long".into()));
     }
@@ -59,7 +59,7 @@ pub fn encode_file_header(name: &str) -> Result<Vec<u8>> {
 
 /// Parse the `[u16 BE name_len][name]` header of a file payload.
 /// Returns the sanitised basename and the header length, i.e. the offset at which the file content starts.
-pub fn parse_file_header(payload: &[u8]) -> Result<(String, usize)> {
+pub(crate) fn parse_file_header(payload: &[u8]) -> Result<(String, usize)> {
     let malformed = |why: &str| ChatError::Protocol(format!("malformed file message: {why}"));
     let len_bytes = payload.get(..2).ok_or_else(|| malformed("too short"))?;
     let header_len = 2 + u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
@@ -77,7 +77,7 @@ pub fn parse_file_header(payload: &[u8]) -> Result<(String, usize)> {
 }
 
 /// Save `content` as a new file named after `name` in `dir`, never overwriting an existing file.
-pub fn save_file(dir: &Path, name: &str, content: &[u8]) -> Result<PathBuf> {
+fn save_file(dir: &Path, name: &str, content: &[u8]) -> Result<PathBuf> {
     std::fs::create_dir_all(dir).io_path_context(dir, "creating directory")?;
     let (mut file, dest) = create_unique_file(dir, name)?;
     file.write_all(content).io_path_context(&dest, "writing")?;
@@ -110,7 +110,7 @@ fn all_names_taken(dir: &Path, name: &str) -> ChatError {
 
 /// Create a new file that does not overwrite any existing file, trying the names from `candidate_names`.
 /// Uses `create_new` (O_EXCL) so the creation is race-free.
-pub fn create_unique_file(dir: &Path, name: &str) -> Result<(File, PathBuf)> {
+fn create_unique_file(dir: &Path, name: &str) -> Result<(File, PathBuf)> {
     // Only a name collision moves on to the next candidate; any other failure would repeat for every name.
     candidate_names(name)
         .map(|candidate| dir.join(candidate))
