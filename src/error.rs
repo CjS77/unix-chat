@@ -2,14 +2,8 @@ use std::fmt;
 
 #[derive(Debug)]
 pub enum ChatError {
-    Io {
-        source: std::io::Error,
-        context: String,
-    },
-    PermissionDenied {
-        path: String,
-        operation: String,
-    },
+    Io { source: std::io::Error, context: String },
+    PermissionDenied { path: String, operation: String },
     Crypto(String),
     KeyNotFound(String),
     ConnectionRefused(String),
@@ -25,10 +19,7 @@ impl fmt::Display for ChatError {
             ChatError::Io { source, context } => write!(f, "{context}: {source}"),
             ChatError::PermissionDenied { path, operation } => {
                 write!(f, "Permission denied {operation} '{path}'.\n")?;
-                write!(
-                    f,
-                    "  Check that you have the correct file permissions and group membership.\n"
-                )?;
+                write!(f, "  Check that you have the correct file permissions and group membership.\n")?;
                 write!(f, "  Run 'uc init' to diagnose your environment.")
             }
             ChatError::Crypto(msg) => write!(f, "Encryption error: {msg}"),
@@ -41,10 +32,7 @@ impl fmt::Display for ChatError {
                 )
             }
             ChatError::SshKeyMissing(path) => {
-                write!(
-                    f,
-                    "SSH key not found at {path}. Run 'uc init' to generate one."
-                )
+                write!(f, "SSH key not found at {path}. Run 'uc init' to generate one.")
             }
             ChatError::Config(msg) => write!(f, "Invalid configuration: {msg}"),
             ChatError::Protocol(msg) => write!(f, "Protocol error: {msg}"),

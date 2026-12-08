@@ -68,9 +68,7 @@ impl Relay {
                 Ok(Some((msg_type, data))) => self.broadcast(msg_type, &data, id),
                 Ok(None) => break,
                 Err(e) => {
-                    if self.shutdown.load(Ordering::Relaxed)
-                        || !e.to_string().contains("Interrupted")
-                    {
+                    if self.shutdown.load(Ordering::Relaxed) || !e.to_string().contains("Interrupted") {
                         break;
                     }
                 }

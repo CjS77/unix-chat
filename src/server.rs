@@ -31,16 +31,12 @@ impl Drop for ServerGuard {
 /// Remove a path only if it is a socket. Refuse if it is a symlink or other file type.
 fn safe_remove_socket(path: &PathBuf) -> Result<()> {
     if path.exists() {
-        let meta =
-            std::fs::symlink_metadata(path).io_path_context(path, "checking existing socket")?;
+        let meta = std::fs::symlink_metadata(path).io_path_context(path, "checking existing socket")?;
         if meta.file_type().is_socket() {
             let _ = std::fs::remove_file(path);
         } else {
             return Err(ChatError::Io {
-                context: format!(
-                    "'{}' exists but is not a socket -- refusing to remove",
-                    path.display()
-                ),
+                context: format!("'{}' exists but is not a socket -- refusing to remove", path.display()),
                 source: std::io::Error::new(std::io::ErrorKind::AlreadyExists, "not a socket"),
             });
         }
@@ -48,13 +44,7 @@ fn safe_remove_socket(path: &PathBuf) -> Result<()> {
     Ok(())
 }
 
-pub fn run(
-    password: Option<&str>,
-    topic: &Topic,
-    peer: Option<&str>,
-    max_connections: usize,
-    shutdown: Arc<AtomicBool>,
-) -> Result<()> {
+pub fn run(password: Option<&str>, topic: &Topic, peer: Option<&str>, max_connections: usize, shutdown: Arc<AtomicBool>) -> Result<()> {
     let username = std::env::var("USER").unwrap_or_else(|_| "unknown".into());
     let safe_username = config::sanitize_peer_name(&username)?;
 
@@ -72,9 +62,7 @@ pub fn run(
             )));
         }
         let ecdh_key = crypto::derive_ecdh_key(&ssh_key_path()?, &peer_pub_path)?;
-        let socket_path = PathBuf::from(format!(
-            "{SOCKET_DIR}/e2ee-{safe_username}-{peer_name}.sock"
-        ));
+        let socket_path = PathBuf::from(format!("{SOCKET_DIR}/e2ee-{safe_username}-{peer_name}.sock"));
         (ecdh_key, socket_path, None)
     } else {
         // Password mode
@@ -93,10 +81,7 @@ pub fn run(
             file.write_all(wrapped.as_bytes())
                 .io_path_context(&path, "writing encrypted session key to")?;
             permissions::set_socket_permissions(&path)?;
-            println!(
-                "Session key published (password-protected) at {}",
-                path.display()
-            );
+            println!("Session key published (password-protected) at {}", path.display());
             Some(path)
         } else {
             None
@@ -111,11 +96,8 @@ pub fn run(
         key_enc_path,
     };
 
-    let listener =
-        UnixListener::bind(&socket_path).io_path_context(&socket_path, "binding server socket")?;
-    listener
-        .set_nonblocking(true)
-        .io_context("setting server socket to non-blocking")?;
+    let listener = UnixListener::bind(&socket_path).io_path_context(&socket_path, "binding server socket")?;
+    listener.set_nonblocking(true).io_context("setting server socket to non-blocking")?;
     permissions::set_socket_permissions(&socket_path)?;
     println!("Chat server started on {}", socket_path.display());
     println!("Waiting for connections...\n");
@@ -125,8 +107,7 @@ pub fn run(
 
     // Internal stream pair: one end goes to the relay, the other is used by
     // the server operator's chat_loop -- identical to a client.
-    let (operator_stream, relay_end) =
-        UnixStream::pair().io_context("creating internal stream pair")?;
+    let (operator_stream, relay_end) = UnixStream::pair().io_context("creating internal stream pair")?;
     relay.add_client(relay_end);
 
     // Accept loop in a background thread.
@@ -145,9 +126,7 @@ pub fn run(
                     if now.duration_since(last_connect) < std::time::Duration::from_secs(1) {
                         rapid_count += 1;
                         if rapid_count >= 5 {
-                            eprintln!(
-                                "Warning: rapid reconnection detected ({rapid_count} in <1s). Possible abuse."
-                            );
+                            eprintln!("Warning: rapid reconnection detected ({rapid_count} in <1s). Possible abuse.");
                             std::thread::sleep(std::time::Duration::from_secs(1));
                         }
                     } else {
@@ -156,9 +135,7 @@ pub fn run(
                     last_connect = now;
 
                     if relay_accept.client_count() >= max_connections {
-                        eprintln!(
-                            "Connection rejected: max connections ({max_connections}) reached"
-                        );
+                        eprintln!("Connection rejected: max connections ({max_connections}) reached");
                         let _ = stream.shutdown(std::net::Shutdown::Both);
                         continue;
                     }
@@ -177,13 +154,7 @@ pub fn run(
     });
 
     // Server operator enters the same chat loop as any client.
-    chat_loop::run(
-        operator_stream,
-        &key,
-        &username,
-        topic.as_str(),
-        Arc::clone(&shutdown),
-    );
+    chat_loop::run(operator_stream, &key, &username, topic.as_str(), Arc::clone(&shutdown));
 
     // Operator quit -- tear everything down.
     shutdown.store(true, std::sync::atomic::Ordering::Relaxed);

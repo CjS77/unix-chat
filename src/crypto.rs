@@ -59,20 +59,17 @@ impl SessionKey {
 
 /// Generate a session key by deriving from the SSH private key file.
 pub fn generate_session_key(ssh_key_path: &std::path::Path) -> Result<SessionKey> {
-    let ssh_key_bytes =
-        Zeroizing::new(std::fs::read(ssh_key_path).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => {
-                ChatError::SshKeyMissing(ssh_key_path.display().to_string())
-            }
-            std::io::ErrorKind::PermissionDenied => ChatError::PermissionDenied {
-                path: ssh_key_path.display().to_string(),
-                operation: "reading SSH key".into(),
-            },
-            _ => ChatError::Io {
-                context: format!("reading SSH key '{}'", ssh_key_path.display()),
-                source: e,
-            },
-        })?);
+    let ssh_key_bytes = Zeroizing::new(std::fs::read(ssh_key_path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => ChatError::SshKeyMissing(ssh_key_path.display().to_string()),
+        std::io::ErrorKind::PermissionDenied => ChatError::PermissionDenied {
+            path: ssh_key_path.display().to_string(),
+            operation: "reading SSH key".into(),
+        },
+        _ => ChatError::Io {
+            context: format!("reading SSH key '{}'", ssh_key_path.display()),
+            source: e,
+        },
+    })?);
 
     let mut salt = [0u8; SALT_LEN];
     rand::rng().fill_bytes(&mut salt);
@@ -127,22 +124,14 @@ pub(crate) fn openssh_pubkey_to_point(pubkey: &PublicKey) -> Result<MontgomeryPo
 /// 4. Derive key: SHA-256(DOMAIN_TAG || shared_point || Pa || Pb)
 pub fn derive_ecdh_key(own_key_path: &Path, peer_pubkey_path: &Path) -> Result<[u8; KEY_LEN]> {
     // Parse our private key and extract the Ed25519 seed
-    let private_key = ssh_key::PrivateKey::read_openssh_file(own_key_path).map_err(|e| {
-        ChatError::Crypto(format!(
-            "Failed to parse SSH private key '{}': {e}",
-            own_key_path.display()
-        ))
-    })?;
+    let private_key = ssh_key::PrivateKey::read_openssh_file(own_key_path)
+        .map_err(|e| ChatError::Crypto(format!("Failed to parse SSH private key '{}': {e}", own_key_path.display())))?;
 
     let scalar = openssh_key_to_bytes(&private_key)?;
 
     // Parse peer's public key
-    let pub_key = ssh_key::PublicKey::read_openssh_file(peer_pubkey_path).map_err(|e| {
-        ChatError::Crypto(format!(
-            "Failed to parse peer public key '{}': {e}",
-            peer_pubkey_path.display()
-        ))
-    })?;
+    let pub_key = ssh_key::PublicKey::read_openssh_file(peer_pubkey_path)
+        .map_err(|e| ChatError::Crypto(format!("Failed to parse peer public key '{}': {e}", peer_pubkey_path.display())))?;
 
     let montgomery = openssh_pubkey_to_point(&pub_key)?;
 
@@ -193,9 +182,7 @@ pub fn derive_ecdh_key(own_key_path: &Path, peer_pubkey_path: &Path) -> Result<[
 pub fn encrypt(key: &[u8; KEY_LEN], username: &str, message: &[u8]) -> Result<Vec<u8>> {
     let username_bytes = username.as_bytes();
     if username_bytes.len() > MAX_USERNAME_LEN {
-        return Err(ChatError::Crypto(format!(
-            "Username too long (max {MAX_USERNAME_LEN} bytes)"
-        )));
+        return Err(ChatError::Crypto(format!("Username too long (max {MAX_USERNAME_LEN} bytes)")));
     }
 
     // Build plaintext: username_len || username || message
@@ -204,8 +191,7 @@ pub fn encrypt(key: &[u8; KEY_LEN], username: &str, message: &[u8]) -> Result<Ve
     plaintext.extend_from_slice(username_bytes);
     plaintext.extend_from_slice(message);
 
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|e| ChatError::Crypto(format!("Failed to create cipher: {e}")))?;
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| ChatError::Crypto(format!("Failed to create cipher: {e}")))?;
 
     let mut nonce_bytes = [0u8; NONCE_LEN];
     rand::rng().fill_bytes(&mut nonce_bytes);
@@ -232,12 +218,11 @@ pub fn decrypt(key: &[u8; KEY_LEN], data: &[u8]) -> Result<(String, Vec<u8>)> {
     let (nonce_bytes, ciphertext) = data.split_at(NONCE_LEN);
     let nonce = Nonce::from_slice(nonce_bytes);
 
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|e| ChatError::Crypto(format!("Failed to create cipher: {e}")))?;
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| ChatError::Crypto(format!("Failed to create cipher: {e}")))?;
 
-    let plaintext = cipher.decrypt(nonce, ciphertext).map_err(|_| {
-        ChatError::Crypto("Decryption failed (wrong key or tampered message)".into())
-    })?;
+    let plaintext = cipher
+        .decrypt(nonce, ciphertext)
+        .map_err(|_| ChatError::Crypto("Decryption failed (wrong key or tampered message)".into()))?;
 
     if plaintext.is_empty() {
         return Err(ChatError::Crypto("Empty plaintext".into()));
@@ -245,9 +230,7 @@ pub fn decrypt(key: &[u8; KEY_LEN], data: &[u8]) -> Result<(String, Vec<u8>)> {
 
     let username_len = plaintext[0] as usize;
     if plaintext.len() < 1 + username_len {
-        return Err(ChatError::Crypto(
-            "Malformed plaintext: username truncated".into(),
-        ));
+        return Err(ChatError::Crypto("Malformed plaintext: username truncated".into()));
     }
 
     let username = String::from_utf8(plaintext[1..1 + username_len].to_vec())
@@ -261,16 +244,10 @@ pub fn decrypt(key: &[u8; KEY_LEN], data: &[u8]) -> Result<(String, Vec<u8>)> {
 /// Returns base64-encoded blob.
 pub fn wrap_key_with_password(session_key: &SessionKey, password: &str) -> Result<String> {
     let mut derived = Zeroizing::new([0u8; KEY_LEN]);
-    pbkdf2::pbkdf2::<Hmac<Sha256>>(
-        password.as_bytes(),
-        PBKDF2_DOMAIN_SEP,
-        PBKDF2_ITERATIONS,
-        derived.as_mut(),
-    )
-    .map_err(|e| ChatError::Crypto(format!("PBKDF2 failed: {e}")))?;
+    pbkdf2::pbkdf2::<Hmac<Sha256>>(password.as_bytes(), PBKDF2_DOMAIN_SEP, PBKDF2_ITERATIONS, derived.as_mut())
+        .map_err(|e| ChatError::Crypto(format!("PBKDF2 failed: {e}")))?;
 
-    let cipher = Aes256Gcm::new_from_slice(derived.as_ref())
-        .map_err(|e| ChatError::Crypto(format!("Failed to create cipher: {e}")))?;
+    let cipher = Aes256Gcm::new_from_slice(derived.as_ref()).map_err(|e| ChatError::Crypto(format!("Failed to create cipher: {e}")))?;
 
     let mut nonce_bytes = [0u8; NONCE_LEN];
     rand::rng().fill_bytes(&mut nonce_bytes);
@@ -285,10 +262,7 @@ pub fn wrap_key_with_password(session_key: &SessionKey, password: &str) -> Resul
     output.extend_from_slice(&nonce_bytes);
     output.extend_from_slice(&ciphertext);
 
-    Ok(base64::Engine::encode(
-        &base64::engine::general_purpose::STANDARD,
-        &output,
-    ))
+    Ok(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &output))
 }
 
 /// Decrypt a session key from a password-protected base64 blob.
@@ -301,23 +275,15 @@ pub fn unwrap_key_with_password(encoded: &str, password: &str) -> Result<Session
     }
 
     let mut derived = Zeroizing::new([0u8; KEY_LEN]);
-    pbkdf2::pbkdf2::<Hmac<Sha256>>(
-        password.as_bytes(),
-        PBKDF2_DOMAIN_SEP,
-        PBKDF2_ITERATIONS,
-        derived.as_mut(),
-    )
-    .map_err(|e| ChatError::Crypto(format!("PBKDF2 failed: {e}")))?;
+    pbkdf2::pbkdf2::<Hmac<Sha256>>(password.as_bytes(), PBKDF2_DOMAIN_SEP, PBKDF2_ITERATIONS, derived.as_mut())
+        .map_err(|e| ChatError::Crypto(format!("PBKDF2 failed: {e}")))?;
 
     let (nonce_bytes, ciphertext) = data.split_at(NONCE_LEN);
     let nonce = Nonce::from_slice(nonce_bytes);
 
-    let cipher = Aes256Gcm::new_from_slice(derived.as_ref())
-        .map_err(|e| ChatError::Crypto(format!("Failed to create cipher: {e}")))?;
+    let cipher = Aes256Gcm::new_from_slice(derived.as_ref()).map_err(|e| ChatError::Crypto(format!("Failed to create cipher: {e}")))?;
 
-    let plaintext = cipher
-        .decrypt(nonce, ciphertext)
-        .map_err(|_| ChatError::InvalidPassword)?;
+    let plaintext = cipher.decrypt(nonce, ciphertext).map_err(|_| ChatError::InvalidPassword)?;
 
     SessionKey::from_bytes(&plaintext)
 }
@@ -410,10 +376,7 @@ mod tests {
         let sas2 = short_auth_string(&key);
         assert_eq!(sas1, sas2, "SAS must be deterministic for the same key");
         assert_eq!(sas1.len(), 6, "SAS must be 6 hex characters");
-        assert!(
-            sas1.chars().all(|c| c.is_ascii_hexdigit()),
-            "SAS must be valid hex"
-        );
+        assert!(sas1.chars().all(|c| c.is_ascii_hexdigit()), "SAS must be valid hex");
     }
 
     #[test]

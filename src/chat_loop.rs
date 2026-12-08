@@ -30,13 +30,7 @@ const COLOR_SYSTEM: &str = "\x1b[33m"; // Yellow for system messages
 
 /// Run the bidirectional chat loop over an established Unix stream.
 /// Blocks until the connection is closed or an error occurs.
-pub fn run(
-    stream: UnixStream,
-    key: &[u8; 32],
-    username: &str,
-    topic: &str,
-    shutdown: Arc<AtomicBool>,
-) {
+pub fn run(stream: UnixStream, key: &[u8; 32], username: &str, topic: &str, shutdown: Arc<AtomicBool>) {
     let write_stream = match stream.try_clone() {
         Ok(s) => s,
         Err(e) => {
@@ -68,14 +62,7 @@ pub fn run(
     let username_owned = username.to_string();
     let topic_owned = topic.to_string();
     let reader_handle = thread::spawn(move || {
-        socket_reader(
-            &stream,
-            &key_copy,
-            &username_owned,
-            &topic_owned,
-            &shutdown_rx,
-            printer,
-        );
+        socket_reader(&stream, &key_copy, &username_owned, &topic_owned, &shutdown_rx, printer);
     });
 
     // Main thread: readline input loop
@@ -148,9 +135,7 @@ fn report_send(sent: Result<SendOutcome, ChatError>, what: &str) -> bool {
     match sent {
         Ok(SendOutcome::Complete) => true,
         Ok(SendOutcome::SourceGrew) => {
-            eprintln!(
-                "{COLOR_SYSTEM}Warning: the {what} grew while it was being sent; only the original size was sent{COLOR_RESET}"
-            );
+            eprintln!("{COLOR_SYSTEM}Warning: the {what} grew while it was being sent; only the original size was sent{COLOR_RESET}");
             true
         }
         Ok(SendOutcome::Cancelled) => {
@@ -189,10 +174,7 @@ fn send_file(outbox: &mut Outbox<UnixStream>, _topic: &str, filename: &str) {
     };
     let total_size = header.len() as u64 + file_len;
     if total_size > chunking::MAX_SINGLE_PAYLOAD as u64 {
-        println!(
-            "{COLOR_SYSTEM}[sharing {basename} ({})...]{COLOR_RESET}",
-            format_size(total_size)
-        );
+        println!("{COLOR_SYSTEM}[sharing {basename} ({})...]{COLOR_RESET}", format_size(total_size));
     }
 
     let reader = Cursor::new(header).chain(BufReader::new(file));
@@ -283,12 +265,7 @@ fn socket_reader(
 
 /// Directory where files shared in `topic` are saved: `~/unix-chat/shared/<topic>`.
 fn shared_dir(topic: &str) -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| {
-        Path::new(&home)
-            .join("unix-chat")
-            .join("shared")
-            .join(topic)
-    })
+    std::env::var_os("HOME").map(|home| Path::new(&home).join("unix-chat").join("shared").join(topic))
 }
 
 /// Render a byte count for display, e.g. `512 KiB` or `48.3 MiB`.
@@ -328,35 +305,22 @@ impl<P: rustyline::ExternalPrinter> Inbox<'_, P> {
         match msg_type {
             MessageType::Text => self.show_text(sender, &payload),
             MessageType::File => self.save_file(sender, &payload),
-            MessageType::PubkeyBroadcast => {
-                handle_received_pubkey(sender, &payload, &mut self.printer)
-            }
+            MessageType::PubkeyBroadcast => handle_received_pubkey(sender, &payload, &mut self.printer),
             MessageType::Chunked => self.handle_chunk(sender, &payload),
-            MessageType::Unknown(t) => {
-                self.notice(format!("Received unknown message type 0x{t:04X}, ignoring"))
-            }
+            MessageType::Unknown(t) => self.notice(format!("Received unknown message type 0x{t:04X}, ignoring")),
         }
     }
 
     fn show_text(&mut self, sender: &str, message: &[u8]) {
         let safe_msg = sanitize_for_terminal(&String::from_utf8_lossy(message));
         let safe_sender = sanitize_for_terminal(sender);
-        let color = if sender == self.own_username {
-            COLOR_SELF
-        } else {
-            COLOR_PEER
-        };
-        let _ = self
-            .printer
-            .print(format!("{color}{safe_sender}> {safe_msg}{COLOR_RESET}"));
+        let color = if sender == self.own_username { COLOR_SELF } else { COLOR_PEER };
+        let _ = self.printer.print(format!("{color}{safe_sender}> {safe_msg}{COLOR_RESET}"));
     }
 
     fn save_file(&mut self, sender: &str, payload: &[u8]) {
-        let saved = transfer::parse_file_header(payload).and_then(|(name, header_len)| {
-            self.reassembler
-                .save_file(&name, &payload[header_len..])
-                .map(|path| (name, path))
-        });
+        let saved = transfer::parse_file_header(payload)
+            .and_then(|(name, header_len)| self.reassembler.save_file(&name, &payload[header_len..]).map(|path| (name, path)));
         match saved {
             Ok((name, path)) => self.announce_file(sender, &name, &path),
             Err(e) => self.notice(format!("Cannot save file from {sender}: {e}")),
@@ -364,21 +328,15 @@ impl<P: rustyline::ExternalPrinter> Inbox<'_, P> {
     }
 
     fn handle_chunk(&mut self, sender: &str, payload: &[u8]) {
-        let event = ChunkedMessage::decode(payload)
-            .and_then(|chunk| self.reassembler.accept(sender, &chunk));
+        let event = ChunkedMessage::decode(payload).and_then(|chunk| self.reassembler.accept(sender, &chunk));
         match event {
             Ok(Event::Pending) => {}
             Ok(Event::FileStarted { name, total }) => {
-                self.notice(format!(
-                    "[{sender} is sharing {name} ({})...]",
-                    format_size(total)
-                ));
+                self.notice(format!("[{sender} is sharing {name} ({})...]", format_size(total)));
             }
             Ok(Event::Cancelled) => self.notice(format!("Transfer from {sender} was cancelled")),
             Ok(Event::FileReceived { name, path }) => self.announce_file(sender, &name, &path),
-            Ok(Event::MessageReceived { msg_type, payload }) => {
-                self.handle_message(msg_type, sender, payload)
-            }
+            Ok(Event::MessageReceived { msg_type, payload }) => self.handle_message(msg_type, sender, payload),
             Err(e) => self.notice(format!("Transfer from {sender} failed: {e}")),
         }
     }
@@ -388,11 +346,7 @@ impl<P: rustyline::ExternalPrinter> Inbox<'_, P> {
     }
 }
 
-fn handle_received_pubkey(
-    sender: &str,
-    pubkey_bytes: &[u8],
-    printer: &mut impl rustyline::ExternalPrinter,
-) {
+fn handle_received_pubkey(sender: &str, pubkey_bytes: &[u8], printer: &mut impl rustyline::ExternalPrinter) {
     let safe_sender = sanitize_for_terminal(sender);
 
     let incoming_key = match validate_pubkey_file(pubkey_bytes, &safe_sender) {
@@ -410,19 +364,12 @@ fn handle_received_pubkey(
 
     // TOFU: use O_EXCL (create_new) to atomically refuse overwriting an existing key file,
     // avoiding a TOCTOU race between exists() and write().
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&dest)
-    {
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&dest) {
         Ok(mut file) => {
             if let Err(e) = std::io::Write::write_all(&mut file, pubkey_bytes) {
                 drop(file);
                 let _ = std::fs::remove_file(&dest);
-                let _ = printer.print(format!(
-                    "{COLOR_SYSTEM}Cannot write pubkey '{}': {e}{COLOR_RESET}",
-                    dest.display()
-                ));
+                let _ = printer.print(format!("{COLOR_SYSTEM}Cannot write pubkey '{}': {e}{COLOR_RESET}", dest.display()));
                 return;
             }
         }
@@ -431,10 +378,7 @@ fn handle_received_pubkey(
             return;
         }
         Err(e) => {
-            let _ = printer.print(format!(
-                "{COLOR_SYSTEM}Cannot write pubkey '{}': {e}{COLOR_RESET}",
-                dest.display()
-            ));
+            let _ = printer.print(format!("{COLOR_SYSTEM}Cannot write pubkey '{}': {e}{COLOR_RESET}", dest.display()));
             return;
         }
     }
@@ -446,17 +390,11 @@ fn handle_received_pubkey(
     ));
 }
 
-fn pubkey_dest_path(
-    sender: &str,
-    safe_sender: &str,
-    printer: &mut impl rustyline::ExternalPrinter,
-) -> Option<PathBuf> {
+fn pubkey_dest_path(sender: &str, safe_sender: &str, printer: &mut impl rustyline::ExternalPrinter) -> Option<PathBuf> {
     let dir = match config::pubkey_dir() {
         Ok(d) => d,
         Err(e) => {
-            let _ = printer.print(format!(
-                "{COLOR_SYSTEM}Cannot determine pubkey directory: {e}{COLOR_RESET}"
-            ));
+            let _ = printer.print(format!("{COLOR_SYSTEM}Cannot determine pubkey directory: {e}{COLOR_RESET}"));
             return None;
         }
     };
@@ -470,20 +408,13 @@ fn pubkey_dest_path(
     match config::sanitize_peer_name(sender) {
         Ok(safe) => Some(dir.join(format!("id_ed25519_unix_chat_{safe}.pub"))),
         Err(e) => {
-            let _ = printer.print(format!(
-                "{COLOR_SYSTEM}[{safe_sender}] rejected pubkey broadcast: {e}{COLOR_RESET}"
-            ));
+            let _ = printer.print(format!("{COLOR_SYSTEM}[{safe_sender}] rejected pubkey broadcast: {e}{COLOR_RESET}"));
             None
         }
     }
 }
 
-fn print_tofu_rejection(
-    dest: &Path,
-    incoming_key: &PublicKey,
-    safe_sender: &str,
-    printer: &mut impl rustyline::ExternalPrinter,
-) {
+fn print_tofu_rejection(dest: &Path, incoming_key: &PublicKey, safe_sender: &str, printer: &mut impl rustyline::ExternalPrinter) {
     let incoming_fp = incoming_key.fingerprint(ssh_key::HashAlg::Sha256);
     let existing_fp = ssh_key::PublicKey::read_openssh_file(dest)
         .map(|k| k.fingerprint(ssh_key::HashAlg::Sha256).to_string())
@@ -500,14 +431,10 @@ fn print_tofu_rejection(
 
 fn validate_pubkey_file(pubkey_bytes: &[u8], user: &String) -> Result<PublicKey, String> {
     // Validate that the payload is a well-formed OpenSSH Ed25519 public key
-    let pubkey_str = std::str::from_utf8(pubkey_bytes).map_err(|e| {
-        format!(
-            "{COLOR_SYSTEM}[{user}] rejected pubkey broadcast: not valid UTF-8. {e}{COLOR_RESET}"
-        )
-    })?;
-    let pub_key = ssh_key::PublicKey::from_openssh(pubkey_str).map_err(|e| {
-        format!("{COLOR_SYSTEM}[{user}] rejected pubkey broadcast: invalid OpenSSH public key: {e}{COLOR_RESET}")
-    })?;
+    let pubkey_str = std::str::from_utf8(pubkey_bytes)
+        .map_err(|e| format!("{COLOR_SYSTEM}[{user}] rejected pubkey broadcast: not valid UTF-8. {e}{COLOR_RESET}"))?;
+    let pub_key = ssh_key::PublicKey::from_openssh(pubkey_str)
+        .map_err(|e| format!("{COLOR_SYSTEM}[{user}] rejected pubkey broadcast: invalid OpenSSH public key: {e}{COLOR_RESET}"))?;
     if pub_key.algorithm().is_ed25519() {
         Ok(pub_key)
     } else {
@@ -524,18 +451,12 @@ mod tests {
 
     #[test]
     fn strips_escape_sequences() {
-        assert_eq!(
-            sanitize_for_terminal("hello\x1b[31mred\x1b[0m"),
-            "hello[31mred[0m"
-        );
+        assert_eq!(sanitize_for_terminal("hello\x1b[31mred\x1b[0m"), "hello[31mred[0m");
     }
 
     #[test]
     fn strips_bell_and_other_control_chars() {
-        assert_eq!(
-            sanitize_for_terminal("normal\x07bell\x01start"),
-            "normalbellstart"
-        );
+        assert_eq!(sanitize_for_terminal("normal\x07bell\x01start"), "normalbellstart");
     }
 
     #[test]

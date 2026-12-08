@@ -8,10 +8,7 @@ pub fn run() -> Result<()> {
     println!("Checking environment...");
 
     // Check for ssh-keygen
-    let has_ssh_keygen = Command::new("which")
-        .arg("ssh-keygen")
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let has_ssh_keygen = Command::new("which").arg("ssh-keygen").output().is_ok_and(|o| o.status.success());
     if has_ssh_keygen {
         println!("  [ok] ssh-keygen");
     } else {
@@ -35,8 +32,7 @@ pub fn run() -> Result<()> {
             .io_context("reading user input from stdin")?;
         if answer.trim().eq_ignore_ascii_case("y") {
             if let Some(parent) = key_path.parent() {
-                std::fs::create_dir_all(parent)
-                    .io_path_context(parent, "creating SSH key directory")?;
+                std::fs::create_dir_all(parent).io_path_context(parent, "creating SSH key directory")?;
             }
             let username = current_username();
             let status = Command::new("ssh-keygen")
@@ -99,27 +95,12 @@ fn user_in_group(username: &str, group: &str) -> bool {
         let mut ngroups: libc::c_int = 64;
         let mut groups = vec![0 as libc::gid_t; ngroups as usize];
         // SAFETY: getgrouplist is safe with valid pointers and correct size
-        let c_username = std::ffi::CString::new(username)
-            .unwrap_or_else(|_| std::ffi::CString::new("unknown").expect("static string"));
+        let c_username = std::ffi::CString::new(username).unwrap_or_else(|_| std::ffi::CString::new("unknown").expect("static string"));
         let primary_gid = unsafe { libc::getegid() };
-        let ret = unsafe {
-            libc::getgrouplist(
-                c_username.as_ptr(),
-                primary_gid,
-                groups.as_mut_ptr(),
-                &mut ngroups,
-            )
-        };
+        let ret = unsafe { libc::getgrouplist(c_username.as_ptr(), primary_gid, groups.as_mut_ptr(), &mut ngroups) };
         if ret == -1 {
             groups.resize(ngroups as usize, 0);
-            unsafe {
-                libc::getgrouplist(
-                    c_username.as_ptr(),
-                    primary_gid,
-                    groups.as_mut_ptr(),
-                    &mut ngroups,
-                )
-            };
+            unsafe { libc::getgrouplist(c_username.as_ptr(), primary_gid, groups.as_mut_ptr(), &mut ngroups) };
         }
         groups.truncate(ngroups as usize);
         return groups.contains(&gid);

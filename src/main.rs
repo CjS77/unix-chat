@@ -68,13 +68,7 @@ fn main() {
                 std::process::exit(1);
             }
             let topic = topic.unwrap_or_else(Topic::from_username);
-            server::run(
-                password.as_deref(),
-                &topic,
-                peer.as_deref(),
-                max_connections,
-                Arc::clone(&shutdown),
-            )
+            server::run(password.as_deref(), &topic, peer.as_deref(), max_connections, Arc::clone(&shutdown))
         }
         Command::Connect { ref name, ref peer } => {
             if name.is_none() && peer.is_none() {

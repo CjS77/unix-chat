@@ -36,10 +36,7 @@ pub enum Event {
     /// The sender abandoned a transfer this receiver was following; its partial data is gone.
     Cancelled,
     /// A non-file message arrived in full.
-    MessageReceived {
-        msg_type: MessageType,
-        payload: Vec<u8>,
-    },
+    MessageReceived { msg_type: MessageType, payload: Vec<u8> },
 }
 
 /// Longest basename most filesystems accept (NAME_MAX). Rejecting longer names up front makes a
@@ -63,11 +60,8 @@ pub(crate) fn parse_file_header(payload: &[u8]) -> Result<(String, usize)> {
     let malformed = |why: &str| ChatError::Protocol(format!("malformed file message: {why}"));
     let len_bytes = payload.get(..2).ok_or_else(|| malformed("too short"))?;
     let header_len = 2 + u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
-    let name_bytes = payload
-        .get(2..header_len)
-        .ok_or_else(|| malformed("filename truncated"))?;
-    let name =
-        std::str::from_utf8(name_bytes).map_err(|_| malformed("invalid filename encoding"))?;
+    let name_bytes = payload.get(2..header_len).ok_or_else(|| malformed("filename truncated"))?;
+    let name = std::str::from_utf8(name_bytes).map_err(|_| malformed("invalid filename encoding"))?;
     // Only the basename is used, which rules out path traversal.
     match Path::new(name).file_name().and_then(|n| n.to_str()) {
         Some(n) if n.len() > MAX_FILENAME_BYTES => Err(malformed("filename too long")),
@@ -86,10 +80,7 @@ fn save_file(dir: &Path, name: &str, content: &[u8]) -> Result<PathBuf> {
 
 /// Candidate file names for `name`, in the order they are tried: `name`, then `stem-1.ext`, `stem-2.ext`, etc.
 fn candidate_names(name: &str) -> impl Iterator<Item = String> + '_ {
-    let stem = Path::new(name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(name);
+    let stem = Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or(name);
     let ext = Path::new(name).extension().and_then(|s| s.to_str());
     std::iter::once(name.to_string()).chain((1..1000u32).map(move |n| match ext {
         Some(e) => format!("{stem}-{n}.{e}"),
@@ -101,10 +92,7 @@ fn candidate_names(name: &str) -> impl Iterator<Item = String> + '_ {
 fn all_names_taken(dir: &Path, name: &str) -> ChatError {
     ChatError::Io {
         source: ErrorKind::AlreadyExists.into(),
-        context: format!(
-            "all candidate names for '{name}' in '{}' are taken",
-            dir.display()
-        ),
+        context: format!("all candidate names for '{name}' in '{}' are taken", dir.display()),
     }
 }
 
@@ -217,10 +205,7 @@ impl Reassembler {
     }
 
     fn resume(&mut self, key: &(String, u64), chunk: &ChunkedMessage) -> Result<Event> {
-        let transfer = self
-            .pending
-            .get_mut(key)
-            .expect("caller checked the transfer is pending");
+        let transfer = self.pending.get_mut(key).expect("caller checked the transfer is pending");
         transfer.append(chunk)?;
         if transfer.received < transfer.total {
             return Ok(Event::Pending);
@@ -233,11 +218,7 @@ impl Reassembler {
         if self.pending.len() < MAX_PENDING {
             return;
         }
-        let oldest = self
-            .pending
-            .iter()
-            .min_by_key(|(_, t)| t.age)
-            .map(|(k, _)| k.clone());
+        let oldest = self.pending.iter().min_by_key(|(_, t)| t.age).map(|(k, _)| k.clone());
         if let Some(key) = oldest {
             self.pending.remove(&key);
         }
@@ -253,9 +234,7 @@ const SPOOL_RAND_LEN: usize = 12;
 fn is_part_file_name(name: &str) -> bool {
     name.strip_prefix(SPOOL_PREFIX)
         .and_then(|rest| rest.strip_suffix(SPOOL_SUFFIX))
-        .is_some_and(|id| {
-            id.len() == SPOOL_RAND_LEN && id.bytes().all(|b| b.is_ascii_alphanumeric())
-        })
+        .is_some_and(|id| id.len() == SPOOL_RAND_LEN && id.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 /// Delete abandoned partial files in `dir`. A live spool holds an exclusive `flock` on its file, so a file that cannot be
@@ -299,10 +278,7 @@ impl Transfer {
     fn append(&mut self, chunk: &ChunkedMessage) -> Result<()> {
         let bad = |why: String| Err(ChatError::Protocol(why));
         if chunk.chunk != self.next_chunk {
-            return bad(format!(
-                "expected chunk {}, got {}",
-                self.next_chunk, chunk.chunk
-            ));
+            return bad(format!("expected chunk {}, got {}", self.next_chunk, chunk.chunk));
         }
         if chunk.total_size != self.total || chunk.msg_type != self.msg_type {
             return bad("chunk does not match the transfer it belongs to".into());
@@ -312,10 +288,7 @@ impl Transfer {
         }
         let received = self.received + chunk.data.len() as u64;
         if received > self.total {
-            return bad(format!(
-                "received {received} bytes, more than the announced {}",
-                self.total
-            ));
+            return bad(format!("received {received} bytes, more than the announced {}", self.total));
         }
         self.sink.write(chunk)?;
         self.received = received;
@@ -404,28 +377,20 @@ impl Spool {
             0 => &chunk.data[self.header_len..],
             _ => chunk.data,
         };
-        (&self.file)
-            .write_all(content)
-            .io_path_context(self.file.path(), "writing")
+        (&self.file).write_all(content).io_path_context(self.file.path(), "writing")
     }
 
     /// Move the finished file to a free name in the spool directory. `persist_noclobber` renames the file into place
     /// atomically without overwriting, so a taken name just moves on to the next candidate. On failure the temp file is
     /// dropped and deleted.
     fn finish(self) -> Result<Event> {
-        let Self {
-            dir, name, file, ..
-        } = self;
+        let Self { dir, name, file, .. } = self;
         let placed = candidate_names(&name)
             .map(|c| dir.join(c))
             .try_fold(file, |file, dest| match file.persist_noclobber(&dest) {
                 Ok(_) => ControlFlow::Break(Ok(dest)),
-                Err(e) if e.error.kind() == ErrorKind::AlreadyExists => {
-                    ControlFlow::Continue(e.file)
-                }
-                Err(e) => {
-                    ControlFlow::Break(Err(e.error).io_path_context(&dest, "moving into place"))
-                }
+                Err(e) if e.error.kind() == ErrorKind::AlreadyExists => ControlFlow::Continue(e.file),
+                Err(e) => ControlFlow::Break(Err(e.error).io_path_context(&dest, "moving into place")),
             });
         match placed {
             ControlFlow::Break(result) => result.map(|path| Event::FileReceived { name, path }),
@@ -468,12 +433,7 @@ mod tests {
     }
 
     /// Split `payload` into chunks of `size` bytes.
-    fn chunks(
-        id: u64,
-        msg_type: MessageType,
-        payload: &[u8],
-        size: usize,
-    ) -> Vec<ChunkedMessage<'_>> {
+    fn chunks(id: u64, msg_type: MessageType, payload: &[u8], size: usize) -> Vec<ChunkedMessage<'_>> {
         payload
             .chunks(size)
             .enumerate()
@@ -502,10 +462,7 @@ mod tests {
     }
 
     fn feed(r: &mut Reassembler, sender: &str, chunks: &[ChunkedMessage]) -> Vec<Event> {
-        chunks
-            .iter()
-            .map(|c| r.accept(sender, c).unwrap())
-            .collect()
+        chunks.iter().map(|c| r.accept(sender, c).unwrap()).collect()
     }
 
     #[test]
@@ -513,11 +470,7 @@ mod tests {
         let (dir, mut r) = setup();
         let content: Vec<u8> = (0..10_000u32).map(|i| (i * 7) as u8).collect();
         let payload = file_payload("data.bin", &content);
-        let events = feed(
-            &mut r,
-            "alice",
-            &chunks(1, MessageType::File, &payload, 999),
-        );
+        let events = feed(&mut r, "alice", &chunks(1, MessageType::File, &payload, 999));
 
         assert_eq!(
             events[0],
@@ -526,11 +479,7 @@ mod tests {
                 total: payload.len() as u64
             }
         );
-        assert!(
-            events[1..events.len() - 1]
-                .iter()
-                .all(|e| *e == Event::Pending)
-        );
+        assert!(events[1..events.len() - 1].iter().all(|e| *e == Event::Pending));
         let expected = dir.path().join("data.bin");
         assert_eq!(
             events.last().unwrap(),
@@ -548,10 +497,7 @@ mod tests {
         let (dir, mut r) = setup();
         let a = file_payload("a.txt", &[b'a'; 5000]);
         let b = file_payload("b.txt", &[b'b'; 7000]);
-        let (a_chunks, b_chunks) = (
-            chunks(1, MessageType::File, &a, 1000),
-            chunks(2, MessageType::File, &b, 1000),
-        );
+        let (a_chunks, b_chunks) = (chunks(1, MessageType::File, &a, 1000), chunks(2, MessageType::File, &b, 1000));
         let interleaved = (0..b_chunks.len()).flat_map(|i| {
             a_chunks
                 .get(i)
@@ -565,14 +511,8 @@ mod tests {
             .count();
 
         assert_eq!(received, 2);
-        assert_eq!(
-            std::fs::read(dir.path().join("a.txt")).unwrap(),
-            vec![b'a'; 5000]
-        );
-        assert_eq!(
-            std::fs::read(dir.path().join("b.txt")).unwrap(),
-            vec![b'b'; 7000]
-        );
+        assert_eq!(std::fs::read(dir.path().join("a.txt")).unwrap(), vec![b'a'; 5000]);
+        assert_eq!(std::fs::read(dir.path().join("b.txt")).unwrap(), vec![b'b'; 7000]);
     }
 
     #[test]
@@ -660,13 +600,8 @@ mod tests {
         let (dir, mut r) = setup();
         let first = file_payload("first.bin", &[1u8; 3000]);
         let second = file_payload("second.bin", &[2u8; 500]);
-        r.accept("alice", &chunks(1, MessageType::File, &first, 1000)[0])
-            .unwrap();
-        feed(
-            &mut r,
-            "alice",
-            &chunks(2, MessageType::File, &second, 1000),
-        );
+        r.accept("alice", &chunks(1, MessageType::File, &first, 1000)[0]).unwrap();
+        feed(&mut r, "alice", &chunks(2, MessageType::File, &second, 1000));
 
         assert!(part_files(dir.path()).is_empty());
         assert!(dir.path().join("second.bin").exists());
@@ -677,8 +612,7 @@ mod tests {
     fn forget_sender_deletes_partial_file() {
         let (dir, mut r) = setup();
         let payload = file_payload("f.bin", &[0u8; 3000]);
-        r.accept("alice", &chunks(1, MessageType::File, &payload, 1000)[0])
-            .unwrap();
+        r.accept("alice", &chunks(1, MessageType::File, &payload, 1000)[0]).unwrap();
         r.forget_sender("alice");
         assert!(part_files(dir.path()).is_empty());
     }
@@ -687,8 +621,7 @@ mod tests {
     fn dropping_reassembler_deletes_partial_files() {
         let (dir, mut r) = setup();
         let payload = file_payload("f.bin", &[0u8; 3000]);
-        r.accept("alice", &chunks(1, MessageType::File, &payload, 1000)[0])
-            .unwrap();
+        r.accept("alice", &chunks(1, MessageType::File, &payload, 1000)[0]).unwrap();
         drop(r);
         assert!(part_files(dir.path()).is_empty());
     }
@@ -740,24 +673,17 @@ mod tests {
 
     #[test]
     fn unchunkable_inner_types_are_rejected() {
-        [MessageType::Unknown(0x99), MessageType::Chunked]
-            .into_iter()
-            .for_each(|msg_type| {
-                let (_dir, mut r) = setup();
-                let chunk = ChunkedMessage {
-                    transfer_id: 1,
-                    msg_type,
-                    total_size: 10,
-                    chunk: 0,
-                    data: b"t",
-                };
-                assert!(
-                    r.accept("alice", &chunk)
-                        .unwrap_err()
-                        .to_string()
-                        .contains("cannot be chunked")
-                );
-            });
+        [MessageType::Unknown(0x99), MessageType::Chunked].into_iter().for_each(|msg_type| {
+            let (_dir, mut r) = setup();
+            let chunk = ChunkedMessage {
+                transfer_id: 1,
+                msg_type,
+                total_size: 10,
+                chunk: 0,
+                data: b"t",
+            };
+            assert!(r.accept("alice", &chunk).unwrap_err().to_string().contains("cannot be chunked"));
+        });
     }
 
     #[test]
@@ -777,10 +703,7 @@ mod tests {
     fn file_without_spool_dir_is_rejected() {
         let mut r = Reassembler::new(None);
         let payload = file_payload("f.bin", &[0u8; 30]);
-        assert!(
-            r.accept("alice", &chunks(1, MessageType::File, &payload, 10)[0])
-                .is_err()
-        );
+        assert!(r.accept("alice", &chunks(1, MessageType::File, &payload, 10)[0]).is_err());
     }
 
     /// Create `name` in `dir` with a modification time older than the sweep grace period.
@@ -831,9 +754,7 @@ mod tests {
         let parts = chunks(0x0123_4567_89ab_cdef, MessageType::File, &payload, 1000);
         r.accept("alice", &parts[0]).unwrap();
         let part = part_files(dir.path()).pop().unwrap();
-        assert!(is_part_file_name(
-            part.file_name().unwrap().to_str().unwrap()
-        ));
+        assert!(is_part_file_name(part.file_name().unwrap().to_str().unwrap()));
         File::options()
             .write(true)
             .open(&part)
@@ -846,10 +767,7 @@ mod tests {
 
         let events = feed(&mut r, "alice", &parts[1..]);
         assert!(matches!(events.last(), Some(Event::FileReceived { .. })));
-        assert_eq!(
-            std::fs::read(dir.path().join("f.bin")).unwrap(),
-            vec![0u8; 3000]
-        );
+        assert_eq!(std::fs::read(dir.path().join("f.bin")).unwrap(), vec![0u8; 3000]);
     }
 
     #[test]
@@ -860,21 +778,13 @@ mod tests {
     #[test]
     fn file_header_round_trips() {
         let header = encode_file_header("notes.txt").unwrap();
-        assert_eq!(
-            parse_file_header(&header).unwrap(),
-            ("notes.txt".to_string(), header.len())
-        );
+        assert_eq!(parse_file_header(&header).unwrap(), ("notes.txt".to_string(), header.len()));
         assert!(encode_file_header(&"a".repeat(70_000)).is_err());
     }
 
     #[test]
     fn parse_file_header_rejects_traversal_and_truncation() {
-        assert_eq!(
-            parse_file_header(&file_payload("../../etc/passwd", b""))
-                .unwrap()
-                .0,
-            "passwd"
-        );
+        assert_eq!(parse_file_header(&file_payload("../../etc/passwd", b"")).unwrap().0, "passwd");
         assert!(parse_file_header(&file_payload("..", b"")).is_err());
         assert!(parse_file_header(&[0u8]).is_err());
         assert!(parse_file_header(&[0u8, 10, b'a']).is_err());
@@ -906,8 +816,7 @@ mod tests {
     #[test]
     fn parse_file_header_rejects_overlong_name() {
         // Built by hand: encode_file_header refuses names this long.
-        let raw_header =
-            |name: &str| [&(name.len() as u16).to_be_bytes()[..], name.as_bytes()].concat();
+        let raw_header = |name: &str| [&(name.len() as u16).to_be_bytes()[..], name.as_bytes()].concat();
         assert!(parse_file_header(&raw_header(&"a".repeat(256))).is_err());
         assert!(parse_file_header(&raw_header(&"é".repeat(128))).is_err());
         assert!(parse_file_header(&file_payload(&"a".repeat(255), b"")).is_ok());

@@ -20,12 +20,7 @@ impl ChatCompleter {
 impl Completer for ChatCompleter {
     type Candidate = Pair;
 
-    fn complete(
-        &self,
-        line: &str,
-        pos: usize,
-        ctx: &Context<'_>,
-    ) -> rustyline::Result<(usize, Vec<Pair>)> {
+    fn complete(&self, line: &str, pos: usize, ctx: &Context<'_>) -> rustyline::Result<(usize, Vec<Pair>)> {
         // After "/share ", complete file paths
         if line.starts_with("/share ") && pos > 7 {
             return self.file_completer.complete(line, pos, ctx);

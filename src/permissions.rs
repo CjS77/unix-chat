@@ -23,11 +23,7 @@ pub fn get_group_gid(name: &str) -> Option<u32> {
     let c_name = CString::new(name).ok()?;
     // SAFETY: getgrnam is safe with a valid C string; we check for null.
     let grp = unsafe { libc::getgrnam(c_name.as_ptr()) };
-    if grp.is_null() {
-        None
-    } else {
-        Some(unsafe { (*grp).gr_gid })
-    }
+    if grp.is_null() { None } else { Some(unsafe { (*grp).gr_gid }) }
 }
 
 /// Returns true if the `unixchat` group exists on this system.
@@ -54,8 +50,7 @@ pub fn ensure_socket_dir() -> Result<()> {
         // Only set permissions/ownership if they differ from the desired state.
         // On Linux, only the directory owner (or root) can chmod/chown, so a
         // second user in the group would get EPERM if we always called these.
-        let meta =
-            std::fs::metadata(dir).io_path_context(dir, "reading metadata of socket directory")?;
+        let meta = std::fs::metadata(dir).io_path_context(dir, "reading metadata of socket directory")?;
         if meta.permissions().mode() & 0o7777 != 0o770 {
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o770))
                 .io_path_context(dir, "setting permissions on socket directory")?;
@@ -82,15 +77,12 @@ pub fn ensure_socket_dir() -> Result<()> {
 /// If the `unixchat` group doesn't exist, a warning is printed and mode 0660 is
 /// still applied (connections will only work for the owner).
 pub fn set_socket_permissions(path: &Path) -> Result<()> {
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
-        .io_path_context(path, "setting permissions on")?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660)).io_path_context(path, "setting permissions on")?;
     if let Some(gid) = get_group_gid(SOCKET_GROUP) {
         set_group_owner(path, gid)?;
     } else {
         let username = std::env::var("USER").unwrap_or_else(|_| "unknown".into());
-        eprintln!(
-            "Warning: '{SOCKET_GROUP}' group not found. Socket is restricted to your user only."
-        );
+        eprintln!("Warning: '{SOCKET_GROUP}' group not found. Socket is restricted to your user only.");
         print_admin_instructions(&username, true);
     }
     Ok(())
@@ -98,8 +90,7 @@ pub fn set_socket_permissions(path: &Path) -> Result<()> {
 
 /// Set the group owner of a path via `lchown` (does not follow symlinks).
 fn set_group_owner(path: &Path, gid: u32) -> Result<()> {
-    let c_path = CString::new(path.as_os_str().as_encoded_bytes())
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let c_path = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     // SAFETY: valid C string, -1 means "don't change owner uid".
     let ret = unsafe { libc::lchown(c_path.as_ptr(), u32::MAX, gid) };
     if ret != 0 {

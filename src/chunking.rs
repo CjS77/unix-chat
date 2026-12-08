@@ -20,8 +20,7 @@ use crate::signal;
 const CHUNK_HEADER_LEN: usize = 8 + 2 + 8 + 4;
 
 /// Largest plaintext payload that still fits in a single frame after encryption.
-pub(crate) const MAX_SINGLE_PAYLOAD: usize =
-    MAX_MESSAGE_SIZE as usize - crypto::MAX_ENCRYPTION_OVERHEAD;
+pub(crate) const MAX_SINGLE_PAYLOAD: usize = MAX_MESSAGE_SIZE as usize - crypto::MAX_ENCRYPTION_OVERHEAD;
 
 /// Largest amount of message data carried by one chunk.
 const MAX_CHUNK_DATA: usize = MAX_SINGLE_PAYLOAD - CHUNK_HEADER_LEN;
@@ -46,8 +45,7 @@ fn max_size(msg_type: MessageType) -> Option<u64> {
 
 /// Like [`max_size`], but a type that cannot be chunked is a protocol error. Shared by the sender and the receiver.
 pub(crate) fn chunk_limit(msg_type: MessageType) -> Result<u64> {
-    max_size(msg_type)
-        .ok_or_else(|| ChatError::Protocol(format!("message type {msg_type:?} cannot be chunked")))
+    max_size(msg_type).ok_or_else(|| ChatError::Protocol(format!("message type {msg_type:?} cannot be chunked")))
 }
 
 /// One piece of a message that was too large for a single frame.
@@ -112,12 +110,7 @@ pub struct Outbox<'a, W: Write> {
 }
 
 impl<'a, W: Write> Outbox<'a, W> {
-    pub fn new(
-        stream: &'a mut W,
-        key: &'a [u8; 32],
-        username: &'a str,
-        cancel: &'a AtomicBool,
-    ) -> Self {
+    pub fn new(stream: &'a mut W, key: &'a [u8; 32], username: &'a str, cancel: &'a AtomicBool) -> Self {
         Self {
             stream,
             key,
@@ -139,12 +132,7 @@ impl<'a, W: Write> Outbox<'a, W> {
     ///
     /// A payload that fits in one frame is sent as a plain frame of `msg_type`. Anything larger is streamed from `reader` as a
     /// series of `Chunked` frames, so at most one chunk is held in memory at a time.
-    pub fn send(
-        &mut self,
-        msg_type: MessageType,
-        mut reader: impl Read,
-        total_size: u64,
-    ) -> Result<SendOutcome> {
+    pub fn send(&mut self, msg_type: MessageType, mut reader: impl Read, total_size: u64) -> Result<SendOutcome> {
         if total_size <= MAX_SINGLE_PAYLOAD as u64 {
             let payload = read_exactly(&mut reader, total_size as usize)?;
             self.send_frame(msg_type, &payload)?;
@@ -153,17 +141,10 @@ impl<'a, W: Write> Outbox<'a, W> {
         self.send_chunked(msg_type, reader, total_size)
     }
 
-    fn send_chunked(
-        &mut self,
-        msg_type: MessageType,
-        mut reader: impl Read,
-        total_size: u64,
-    ) -> Result<SendOutcome> {
+    fn send_chunked(&mut self, msg_type: MessageType, mut reader: impl Read, total_size: u64) -> Result<SendOutcome> {
         let limit = chunk_limit(msg_type)?;
         if total_size > limit {
-            return Err(ChatError::Protocol(format!(
-                "message too large: {total_size} bytes (max {limit})"
-            )));
+            return Err(ChatError::Protocol(format!("message too large: {total_size} bytes (max {limit})")));
         }
         let cancel = self.cancel;
         let mut sender = ChunkSender {
@@ -181,9 +162,7 @@ impl<'a, W: Write> Outbox<'a, W> {
                     return Ok(SendOutcome::Cancelled);
                 }
                 let len = chunk_len.min(total_size - index * chunk_len) as usize;
-                sender
-                    .send(&read_exactly(&mut reader, len)?)
-                    .map(|()| SendOutcome::Complete)
+                sender.send(&read_exactly(&mut reader, len)?).map(|()| SendOutcome::Complete)
             })
             .find(|step| !matches!(step, Ok(SendOutcome::Complete)));
         match stopped {
@@ -219,8 +198,7 @@ impl<W: Write> ChunkSender<'_, '_, W> {
             chunk: self.next_chunk,
             data,
         };
-        self.outbox
-            .send_frame(MessageType::Chunked, &chunk.encode())?;
+        self.outbox.send_frame(MessageType::Chunked, &chunk.encode())?;
         self.next_chunk += 1;
         Ok(())
     }
@@ -246,9 +224,7 @@ fn outcome_for(reader: &mut impl Read) -> std::io::Result<SendOutcome> {
 fn read_exactly(reader: &mut impl Read, len: usize) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf).map_err(|e| match e.kind() {
-        std::io::ErrorKind::UnexpectedEof => {
-            ChatError::Protocol("source ended before the expected size was read".into())
-        }
+        std::io::ErrorKind::UnexpectedEof => ChatError::Protocol("source ended before the expected size was read".into()),
         _ => e.into(),
     })?;
     Ok(buf)
@@ -324,11 +300,7 @@ mod tests {
                 ChunkedMessage::decode(data).unwrap()
             })
             .collect();
-        assert!(
-            chunks
-                .iter()
-                .all(|c| c.transfer_id == chunks[0].transfer_id)
-        );
+        assert!(chunks.iter().all(|c| c.transfer_id == chunks[0].transfer_id));
         assert!(
             chunks
                 .iter()
@@ -367,11 +339,8 @@ mod tests {
     #[test]
     fn oversized_transfer_is_rejected_before_sending() {
         let mut wire = Vec::new();
-        let result = Outbox::new(&mut wire, &KEY, "alice", &AtomicBool::new(false)).send(
-            MessageType::File,
-            std::io::empty(),
-            MAX_TRANSFER_SIZE + 1,
-        );
+        let result =
+            Outbox::new(&mut wire, &KEY, "alice", &AtomicBool::new(false)).send(MessageType::File, std::io::empty(), MAX_TRANSFER_SIZE + 1);
         assert!(result.is_err());
         assert!(wire.is_empty());
     }
@@ -393,10 +362,7 @@ mod tests {
         }
     }
 
-    fn send_cancelling_after(
-        limit: u64,
-        payload_len: usize,
-    ) -> (SendOutcome, Vec<(MessageType, Vec<u8>)>) {
+    fn send_cancelling_after(limit: u64, payload_len: usize) -> (SendOutcome, Vec<(MessageType, Vec<u8>)>) {
         let cancel = AtomicBool::new(false);
         let reader = CancelAfter {
             data: Cursor::new(vec![9u8; payload_len]),
@@ -414,10 +380,7 @@ mod tests {
     fn cancel_after_first_chunk_stops_and_sends_abort() {
         let (outcome, sent) = send_cancelling_after(MAX_CHUNK_DATA as u64, MAX_CHUNK_DATA * 3);
         assert_eq!(outcome, SendOutcome::Cancelled);
-        let chunks: Vec<_> = sent
-            .iter()
-            .map(|(_, d)| ChunkedMessage::decode(d).unwrap())
-            .collect();
+        let chunks: Vec<_> = sent.iter().map(|(_, d)| ChunkedMessage::decode(d).unwrap()).collect();
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].data.len(), MAX_CHUNK_DATA);
         assert!(chunks[1].data.is_empty());
@@ -429,8 +392,7 @@ mod tests {
     fn cancel_before_first_chunk_sends_nothing() {
         let payload = vec![0u8; MAX_CHUNK_DATA * 2];
         let mut wire = Vec::new();
-        let outcome = Outbox::new(&mut wire, &KEY, "alice", &AtomicBool::new(true))
-            .send_bytes(MessageType::File, &payload);
+        let outcome = Outbox::new(&mut wire, &KEY, "alice", &AtomicBool::new(true)).send_bytes(MessageType::File, &payload);
         assert_eq!(outcome.unwrap(), SendOutcome::Cancelled);
         assert!(wire.is_empty());
     }
@@ -440,17 +402,10 @@ mod tests {
         let payload = vec![0u8; MAX_CHUNK_DATA + 10];
         let mut wire = Vec::new();
         let claimed = (MAX_CHUNK_DATA * 2) as u64;
-        let result = Outbox::new(&mut wire, &KEY, "alice", &AtomicBool::new(false)).send(
-            MessageType::File,
-            payload.as_slice(),
-            claimed,
-        );
+        let result = Outbox::new(&mut wire, &KEY, "alice", &AtomicBool::new(false)).send(MessageType::File, payload.as_slice(), claimed);
         assert!(result.is_err());
         let sent = frames(wire);
-        let last = ChunkedMessage::decode(&sent.last().unwrap().1)
-            .unwrap()
-            .data
-            .len();
+        let last = ChunkedMessage::decode(&sent.last().unwrap().1).unwrap().data.len();
         assert_eq!((sent.len(), last), (2, 0));
     }
 
@@ -459,18 +414,10 @@ mod tests {
         let payload = vec![1u8; MAX_CHUNK_DATA + 10];
         let mut wire = Vec::new();
         let announced = (MAX_CHUNK_DATA + 5) as u64;
-        let outcome = Outbox::new(&mut wire, &KEY, "a", &AtomicBool::new(false)).send(
-            MessageType::File,
-            payload.as_slice(),
-            announced,
-        );
+        let outcome = Outbox::new(&mut wire, &KEY, "a", &AtomicBool::new(false)).send(MessageType::File, payload.as_slice(), announced);
         assert_eq!(outcome.unwrap(), SendOutcome::SourceGrew);
         let mut small_wire = Vec::new();
-        let small = Outbox::new(&mut small_wire, &KEY, "a", &AtomicBool::new(false)).send(
-            MessageType::File,
-            &b"abc"[..],
-            2,
-        );
+        let small = Outbox::new(&mut small_wire, &KEY, "a", &AtomicBool::new(false)).send(MessageType::File, &b"abc"[..], 2);
         assert_eq!(small.unwrap(), SendOutcome::SourceGrew);
     }
 
@@ -491,12 +438,10 @@ mod tests {
 
     #[test]
     fn unchunkable_types_are_rejected_before_sending() {
-        [MessageType::Chunked, MessageType::Unknown(0x99)]
-            .into_iter()
-            .for_each(|t| {
-                let (err, wire) = send_err(t, MAX_SINGLE_PAYLOAD as u64 + 1);
-                assert!(err.contains("cannot be chunked"), "{err}");
-                assert!(wire.is_empty());
-            });
+        [MessageType::Chunked, MessageType::Unknown(0x99)].into_iter().for_each(|t| {
+            let (err, wire) = send_err(t, MAX_SINGLE_PAYLOAD as u64 + 1);
+            assert!(err.contains("cannot be chunked"), "{err}");
+            assert!(wire.is_empty());
+        });
     }
 }
